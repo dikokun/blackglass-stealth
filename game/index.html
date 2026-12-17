@@ -1,0 +1,1323 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BLACKGLASS — Last Extraction</title>
+<style>
+  html,body{margin:0;background:#05070a;color:#d7e3ee;font-family:ui-monospace,Menlo,Consolas,monospace}
+  #wrap{display:flex;flex-direction:column;align-items:center;gap:8px;padding:10px}
+  canvas{background:#0a0e13;border:1px solid #26313d;box-shadow:0 0 40px #000;max-width:calc(100vw - 22px);height:auto}
+  #bar{width:960px;max-width:calc(100vw - 22px);display:flex;justify-content:center;text-align:center;font-size:11px;line-height:1.35;color:#8fa6b8}
+  b{color:#ffd76a}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="960" height="640"></canvas>
+  <div id="bar"><span><b>WASD</b> move · <b>Mouse</b> aim · auto-fire · <b>Shift</b> sprint · <b>C</b> sneak · <b>Space</b> ability · <b>V</b> knife · <b>E</b> heal · <b>Q</b> scan · <b>T</b> reload · <b>F</b> revive · <b>1-5</b> hero</span><span id="status"></span></div>
+</div>
+<script>
+'use strict';
+// BLACKGLASS — Last Extraction. Top-down stealth shooter: flashlight vision cone with
+// raycast shadows, fog of war, sound ripples through walls, auto-fire inside the cone,
+// hero classes, tactical bots, shrinking zone, extraction exit.
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 960, H = 640, TILE = 32, COLS = 30, ROWS = 20;
+
+// Map: # wall, C crate (cover), . floor, E exit, P player, G guard spawn, L loot
+const MAP = [
+  '##############################',
+  '#....C......#........#...C...#',
+  '#.P..C..G...#...CC...#.......#',
+  '#....C......D........D...G...#',
+  '#..CC....#####..##...#####...#',
+  '#........#...#..##.......#...#',
+  '#..G.....#...#......C....#...#',
+  '#........D...D..CC.......D...#',
+  '#####.########..####.#########',
+  '#......C.....##....##....C...#',
+  '#.CC.......G....##......CC...#',
+  '#......C.....##....##........#',
+  '#####.########..####.#####.###',
+  '#........#......CC......#....#',
+  '#..G.....D..CC......G...D..L.#',
+  '#........#......CC......#....#',
+  '#..CC....#####..##...#####...#',
+  '#....C......#........#...C...#',
+  '#.L..C..G...#...CC...#....E..#',
+  '##############################',
+];
+
+const CLASSES = [
+  { name: 'SCOUT',   hp: 80,  speed: 3.4, cone: 0.52, range: 310, dmg: 9,  rate: 7,  noise: 0.7, color: '#57d7ff', gun: 'SMG' },
+  { name: 'SNIPER',  hp: 70,  speed: 2.6, cone: 0.34, range: 440, dmg: 34, rate: 1.4, noise: 1.4, color: '#ffd76a', gun: 'RIFLE' },
+  { name: 'TANK',    hp: 170, speed: 2.3, cone: 0.68, range: 250, dmg: 6,  rate: 11, noise: 1.2, color: '#ff7a59', gun: 'LMG' },
+  { name: 'AMBUSHER',hp: 90,  speed: 3.1, cone: 0.48, range: 270, dmg: 16, rate: 3.5,noise: 0.45,color: '#b78cff', gun: 'SHOTGUN' },
+  { name: 'TROOPER', hp: 110, speed: 2.9, cone: 0.52, range: 310, dmg: 11, rate: 5.5,noise: 0.9, color: '#2eff9a', gun: 'CARBINE' },
+];
+const GEAR = ['ARMOR','MEDKIT','AMMO','SHIELD','ENHANCER'];
+const ABILITY = { SCOUT: 'DASH', SNIPER: 'FOCUS', TANK: 'AEGIS', AMBUSHER: 'SMOKE', TROOPER: 'GRENADE' };
+
+let walls = [], crates = [], loot = [], exit = null;
+let player, ally = null, bots = [], bullets = [], ripples = [], particles = [], explored = new Set();
+let mode = 'extract', messageTimer = 0;
+const DEMO = new URLSearchParams(location.search).has('demo');
+// Furniture is solid cover, not decoration you walk through.
+const FURNITURE = [[100,92,120,52],[40,150,26,92],[168,188,52,30],[655,105,110,62],
+  [705,445,120,70],[435,95,100,44],[425,515,110,52],[105,545,130,40]];
+function setMessage(m, secs = 2.6) { message = m; messageTimer = secs; }
+// Tiny synthesized audio (shots/steps/reload), started on first input.
+let audioCtx = null, muted = false;
+function initAudio() { if (!audioCtx) { try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} } if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume(); }
+function blip(freq, dur, gain, type = 'square') {
+  if (!audioCtx || muted) return;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(gain, audioCtx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + dur);
+  o.connect(g).connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + dur);
+}
+let zone = { x: W/2, y: H/2, r: 620, target: 620, timer: 0 };
+let keys = {}, mouse = { x: W/2, y: H/2, sx: W/2, sy: H/2, down: false };
+let soundMarks = [], intel = [], intelGot = 0;
+let smokes = [], grenades = [], lastHit = null;
+let time = 0, state = 'play', message = '', kills = 0, trauma = 0;
+const ZOOM = 1.85; let camX = 0, camY = 0;
+const mask = document.createElement('canvas'); mask.width = W; mask.height = H;
+const mctx = mask.getContext('2d');
+
+function tileAt(x, y) {
+  const c = Math.floor(x / TILE), r = Math.floor(y / TILE);
+  if (c < 0 || r < 0 || c >= COLS || r >= ROWS) return '#';
+  return MAP[r][c];
+}
+const tileSolid = (x, y) => tileAt(x, y) === '#' || tileAt(x, y) === 'C';
+const solid = (x, y) => tileSolid(x, y)
+  || FURNITURE.some(([fx, fy, fw, fh]) => x > fx && x < fx + fw && y > fy && y < fy + fh);
+// Low furniture (coffee table, bed, tub, counters) blocks movement, not sight or
+// bullets. Only walls, crates and the bookshelf are tall cover.
+const TALL = [[40,150,26,92]];
+const tallSolid = (x, y) => tileSolid(x, y)
+  || TALL.some(([fx, fy, fw, fh]) => x > fx && x < fx + fw && y > fy && y < fy + fh);
+function los(x1, y1, x2, y2) {
+  const d = Math.hypot(x2 - x1, y2 - y1), steps = Math.max(1, Math.ceil(d / 6));
+  for (let i = 1; i < steps; i++) {
+    const t = i / steps;
+    if (tallSolid(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t)) return false;
+  }
+  return true;
+}
+function rayDist(x, y, ang, max) {
+  const dx = Math.cos(ang), dy = Math.sin(ang);
+  for (let d = 2; d <= max; d += 2) if (tallSolid(x + dx * d, y + dy * d)) return d;
+  return max;
+}
+function moveActor(a, dx, dy) {
+  const r = a.radius;
+  if (!solid(a.x + dx + Math.sign(dx) * r, a.y - r + 2) && !solid(a.x + dx + Math.sign(dx) * r, a.y + r - 2)) a.x += dx;
+  if (!solid(a.x - r + 2, a.y + dy + Math.sign(dy) * r) && !solid(a.x + r - 2, a.y + dy + Math.sign(dy) * r)) a.y += dy;
+}
+
+function makeActor(x, y, cls, isPlayer) {
+  const a = { x, y, cls, hp: cls.hp, maxhp: cls.hp, angle: 0, radius: 11, isPlayer,
+           magSize: { SNIPER: 6, TANK: 60, AMBUSHER: 8, SCOUT: 30, TROOPER: 24 }[cls.name] || 30,
+           state: 'patrol', wp: null, alert: 0, heard: null, heardAge: 0, cooldown: 0, stepTimer: 0, dead: false, seen: 0, ammo: 30, mag: 30, reloading: 0, scanCd: 0, knifeCd: 0, knifeSwing: 0, healCharges: 1, sprintCd: 0, flash: 0, moveState: 'idle', team: isPlayer ? 'player' : 'enemy', downed: false, bleed: 0, revive: 0, react: 0, burst: 0, burstPause: 0, path: null, repath: 0, stamina: 100, healing: 0, abilityCd: 0, abilityTimer: 0, shieldHp: 0, classIdx: CLASSES.indexOf(cls) };
+  a.mag = a.magSize; a.ammo = a.magSize;
+  return a;
+}
+function reset(classIdx = 0) {
+  walls = []; crates = []; loot = []; bots = []; bullets = []; ripples = []; particles = [];
+  explored = new Set(); soundMarks = []; smokes = []; grenades = []; lastHit = null; intelGot = 0; time = 0; state = DEMO ? 'play' : 'menu'; message = ''; messageTimer = 0; kills = 0;
+  zone = { x: W/2, y: H/2, r: 640, target: 640, timer: 0 };
+  const botClasses = [CLASSES[0], CLASSES[2], CLASSES[0], CLASSES[1], CLASSES[2], CLASSES[0], CLASSES[1], CLASSES[2]];
+  let bi = 0;
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const ch = MAP[r][c], x = c * TILE + 16, y = r * TILE + 16;
+    if (ch === '#') walls.push([c, r]);
+    if (ch === 'C') crates.push([c, r]);
+    if (ch === 'L') loot.push({ x, y, taken: false, kind: GEAR[loot.length % GEAR.length] });
+    if (ch === 'E') exit = { x, y };
+    if (ch === 'P') player = makeActor(x, y, CLASSES[classIdx], true);
+    if (ch === 'G') bots.push(makeActor(x, y, botClasses[bi++ % botClasses.length], false));
+  }
+  // Extra gear scattered through rooms (armor/medkit/ammo/shield/enhancer), picked up by standing on it.
+  const gearSpots = [[150,110],[480,150],[820,120],[200,330],[560,330],[860,330],[150,520],[480,470],[820,520],[330,220],[640,220]];
+  for (const [gx, gy] of gearSpots) if (!solid(gx, gy)) loot.push({ x: gx, y: gy, taken: false, kind: GEAR[loot.length % GEAR.length] });
+  intel = [{ x: 480, y: 300, taken: false }, { x: 848, y: 368, taken: false }]
+    .filter(i => !solid(i.x, i.y));
+  for (const b of bots) { b.angle = Math.random() * Math.PI * 2; pickWaypoint(b); }
+  ally = makeActor(player.x - 4, player.y + 46, CLASSES[4], false);
+  ally.team = 'ally'; ally.angle = player.angle;
+}
+function findPath(sx, sy, tx, ty) {
+  const key = (c, r) => r * COLS + c;
+  const sc = Math.floor(sx / TILE), sr = Math.floor(sy / TILE);
+  const tc = Math.floor(tx / TILE), tr = Math.floor(ty / TILE);
+  const pass = (c, r) => c >= 0 && r >= 0 && c < COLS && r < ROWS
+    && MAP[r][c] !== '#' && MAP[r][c] !== 'C' && !solid(c * TILE + 16, r * TILE + 16);
+  if (!pass(tc, tr) && !(tc === sc && tr === sr)) return null;
+  const prev = new Map([[key(sc, sr), null]]), q = [[sc, sr]];
+  while (q.length) {
+    const [c, r] = q.shift();
+    if (c === tc && r === tr) break;
+    for (const [dc, dr] of [[1,0],[-1,0],[0,1],[0,-1]]) {
+      const nc = c + dc, nr = r + dr;
+      if (pass(nc, nr) && !prev.has(key(nc, nr))) { prev.set(key(nc, nr), [c, r]); q.push([nc, nr]); }
+    }
+  }
+  if (!prev.has(key(tc, tr))) return null;
+  const path = []; let cur = [tc, tr];
+  while (cur) { path.push({ x: cur[0] * TILE + 16, y: cur[1] * TILE + 16 }); cur = prev.get(key(cur[0], cur[1])); }
+  path.reverse(); path.push({ x: tx, y: ty });
+  return path;
+}
+function pickWaypoint(b) {
+  for (let i = 0; i < 40; i++) {
+    const x = 48 + Math.random() * (W - 96), y = 48 + Math.random() * (H - 96);
+    if (!solid(x, y)) { b.wp = { x, y }; return; }
+  }
+}
+function emitRipple(x, y, radius, color) {
+  if (ripples.length > 23) ripples.shift();
+  ripples.push({ x, y, r: 4, max: Math.min(radius * 0.45, 54), color, a: 0.8, life: 1.6, age: 0 });
+  soundMarks.push({ x, y, color, life: 2.4 });
+  if (soundMarks.length > 40) soundMarks.shift();
+}
+function hear(x, y, radius, source) {
+  emitRipple(x, y, radius, source === player ? '255,90,90' : '255,190,90');
+  for (const b of bots) {
+    if (b.dead || b === source) continue;
+    if (Math.hypot(b.x - x, b.y - y) < radius) { b.heard = { x, y }; b.heardAge = 0; b.alert = Math.max(b.alert, 0.6); }
+  }
+}
+function inCone(viewer, target) {
+  const d = Math.hypot(target.x - viewer.x, target.y - viewer.y);
+  if (d > viewer.cls.range) return false;
+  // Smoke breaks sight both ways past point-blank range.
+  if (d > 62 && smokes.some(s => Math.hypot(target.x - s.x, target.y - s.y) < s.r
+      || Math.hypot(viewer.x - s.x, viewer.y - s.y) < s.r)) return false;
+  let diff = Math.atan2(target.y - viewer.y, target.x - viewer.x) - viewer.angle;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  return Math.abs(diff) < viewer.cls.cone / 2 && los(viewer.x, viewer.y, target.x, target.y);
+}
+function shoot(a, target) {
+  const spread = a.team === 'enemy' ? Math.max(0.03, 0.16 - a.react * 0.12) : 0.05;
+  const ang = Math.atan2(target.y - a.y, target.x - a.x) + (Math.random() - 0.5) * spread * 2;
+  blip(a.team === 'enemy' ? 180 : 240, 0.07, 0.05, 'sawtooth');
+  const pellets = a.cls.name === 'AMBUSHER' ? 5 : 1;
+  for (let pi = 0; pi < pellets; pi++) {
+    const pa = ang + (pellets > 1 ? (pi - 2) * 0.07 + (Math.random() - 0.5) * 0.04 : 0);
+    bullets.push({ x: a.x + Math.cos(pa) * 14, y: a.y + Math.sin(pa) * 14,
+                   vx: Math.cos(pa) * 11, vy: Math.sin(pa) * 11,
+                   dmg: (pellets > 1 ? Math.round(a.cls.dmg / 2) : a.cls.dmg)
+                     * (a === player && a.cls.name === 'SNIPER' && a.abilityTimer > 0 ? 2 : 1),
+                   from: a, life: pellets > 1 ? 26 : 60 });
+  }
+  hear(a.x, a.y, 260 * a.cls.noise, a);
+  for (let i = 0; i < 3; i++) particles.push({ x: a.x + Math.cos(ang) * 16, y: a.y + Math.sin(ang) * 16,
+    vx: Math.cos(ang) * 2 + (Math.random() - .5), vy: Math.sin(ang) * 2 + (Math.random() - .5), life: 6, color: '#ffd76a' });
+}
+function damage(a, dmg, from) {
+  if (a.dead || a.downed) return;
+  if (a === player) lastHit = { ang: Math.atan2(from.y - a.y, from.x - a.x), t: 1.1 };
+  if (a.shieldHp > 0) { const absorbed = Math.min(a.shieldHp, dmg); a.shieldHp -= absorbed; dmg -= absorbed; }
+  a.hp -= dmg; a.alert = 1; a.heard = { x: from.x, y: from.y }; a.heardAge = 0; a.healing = 0;
+  for (let i = 0; i < 6; i++) particles.push({ x: a.x, y: a.y, vx: (Math.random() - .5) * 3,
+    vy: (Math.random() - .5) * 3, life: 18, color: '#ff5468' });
+  if (a.hp <= 0 && !a.dead) {
+    trauma = Math.min(1, trauma + (a === player ? 0.45 : 0.25));
+    if (a === player && ally && !ally.dead && !ally.downed) {
+      a.hp = 0; a.downed = true; a.bleed = 25; a.revive = 0;
+      setMessage('DOWN — teammate coming to revive', 4);
+    } else if (a === ally && !player.dead && !player.downed) {
+      a.hp = 0; a.downed = true; a.bleed = 25; a.revive = 0;
+      setMessage('TEAMMATE DOWN — hold F beside them to revive', 4);
+    } else {
+      a.dead = true;
+      if (a === player) { state = 'dead'; setMessage('SIGNAL LOST — press R to redeploy', 99); }
+      else if (a !== ally) { kills++;
+        loot.push({ x: a.x, y: a.y, taken: false, kind: kills % 2 ? 'MEDKIT' : 'AMMO' }); }
+    }
+  }
+}
+
+function update(dt) {
+  if (state !== 'play') return;
+  time += dt;
+  if (messageTimer > 0) { messageTimer -= dt; if (messageTimer <= 0) message = ''; }
+  for (const a of [player, ally]) if (a && a.downed) {
+    a.bleed -= dt;
+    if (a.bleed <= 0) { a.downed = false; a.dead = true;
+      if (a === player) { state = 'dead'; setMessage('SIGNAL LOST — press R to redeploy', 99); }
+      else setMessage('TEAMMATE LOST', 4); }
+  }
+  // Player
+  let dx = (keys.d ? 1 : 0) - (keys.a ? 1 : 0), dy = (keys.s ? 1 : 0) - (keys.w ? 1 : 0);
+  const sneak = keys.c;
+  if (keys.shift && !sneak && (dx || dy) && player.stamina > 0) player.stamina = Math.max(0, player.stamina - dt * 26);
+  else player.stamina = Math.min(100, player.stamina + dt * 16);
+  const sprint = keys.shift && !sneak && player.stamina > 0;
+  if (player.downed || player.healing > 0) { dx = 0; dy = 0; }
+  player.moveState = (dx || dy) ? (sprint ? 'sprint' : sneak ? 'sneak' : 'walk') : 'idle';
+  if (dx || dy) {
+    const len = Math.hypot(dx, dy);
+    const sp = player.cls.speed * 60 * (sprint ? 1.55 : sneak ? 0.45 : 1) * dt; // px/sec, frame-rate independent
+    moveActor(player, dx / len * sp, dy / len * sp);
+    player.stepTimer -= dt * (sprint ? 1.7 : sneak ? 0.4 : 1);
+    if (player.stepTimer <= 0) {
+      player.stepTimer = 0.42;
+      if (!sneak) { hear(player.x, player.y, (sprint ? 260 : 150) * player.cls.noise, player); blip(sprint ? 90 : 70, 0.05, 0.02, 'sine'); }
+    }
+  }
+  mouse.x = camX + mouse.sx / ZOOM; mouse.y = camY + mouse.sy / ZOOM;
+  player.angle = Math.atan2(mouse.y - player.y, mouse.x - player.x);
+  player.cooldown -= dt;
+  player.scanCd = Math.max(0, player.scanCd - dt);
+  if (player.reloading > 0) { player.reloading -= dt; if (player.reloading <= 0) player.ammo = player.mag; }
+  if (keys.q && player.scanCd <= 0) { // scan ability: reveal bots briefly
+    player.scanCd = 8;
+    for (const b of bots) if (!b.dead) emitRipple(b.x, b.y, 90, '120,220,255');
+    setMessage('SCAN'); blip(880, 0.18, 0.04, 'sine');
+  }
+  player.knifeCd = Math.max(0, player.knifeCd - dt);
+  player.knifeSwing = Math.max(0, player.knifeSwing - dt);
+  if (keys.v && player.knifeCd <= 0 && !player.downed && player.healing <= 0) {
+    // Knife: the close-range answer when a gun is useless. Silent — no hear()
+    // call, so no ripple and no guard is alerted by the swing itself. It only
+    // reaches what the player faces with clear line of sight: no stabbing
+    // through walls, crates, or backwards. From behind, or on a guard who has
+    // not seen the player, it is a full takedown; face-to-face on an alerted
+    // guard it wounds for 70 and he knows exactly where it came from.
+    keys.v = false; player.knifeCd = 0.55; player.knifeSwing = 0.24;
+    blip(1400, 0.06, 0.015, 'sine');
+    const angDiff = (a, b) => { let d = a - b; while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2; return Math.abs(d); };
+    const near = bots.filter(b => !b.dead && !b.downed
+        && Math.hypot(b.x - player.x, b.y - player.y) < 46
+        && angDiff(Math.atan2(b.y - player.y, b.x - player.x), player.angle) < 1.15
+        && los(player.x, player.y, b.x, b.y))
+      .sort((a, b) => Math.hypot(a.x - player.x, a.y - player.y) - Math.hypot(b.x - player.x, b.y - player.y))[0];
+    if (near) {
+      const behind = angDiff(Math.atan2(player.y - near.y, player.x - near.x), near.angle) > 2.0;
+      const unaware = near.seen <= 0 && near.alert < 0.5;
+      if (behind || unaware) { damage(near, 999, player); setMessage('SILENT TAKEDOWN'); }
+      else { damage(near, 70, player); setMessage('KNIFE HIT'); }
+      trauma = Math.min(1, trauma + 0.12);
+    } else setMessage('KNIFE MISS', 1.1);
+  }
+  // Hero ability (Space): one distinct tool per hero, like Bullet Echo.
+  player.abilityCd = Math.max(0, player.abilityCd - dt);
+  player.abilityTimer = Math.max(0, player.abilityTimer - dt);
+  if (player.abilityTimer <= 0) player.shieldHp = 0;
+  if (lastHit) { lastHit.t -= dt; if (lastHit.t <= 0) lastHit = null; }
+  if ((keys[' '] || keys.g) && player.abilityCd <= 0 && !player.downed && player.healing <= 0) {
+    keys[' '] = false; keys.g = false;
+    const name = player.cls.name;
+    player.abilityCd = { SCOUT: 5, SNIPER: 10, TANK: 12, AMBUSHER: 11, TROOPER: 9 }[name];
+    if (name === 'SCOUT') { // dash toward aim, stopped by walls
+      for (let i = 0; i < 12; i++) moveActor(player, Math.cos(player.angle) * 8, Math.sin(player.angle) * 8);
+      hear(player.x, player.y, 130, player);
+    } else if (name === 'SNIPER') player.abilityTimer = 3.5; // focus: longer, harder shots
+    else if (name === 'TANK') { player.abilityTimer = 5; player.shieldHp = 60; }
+    else if (name === 'AMBUSHER') { smokes.push({ x: player.x, y: player.y, r: 74, life: 4.5 }); hear(player.x, player.y, 90, player); }
+    else grenades.push({ x: player.x, y: player.y,
+      vx: Math.cos(player.angle) * 4.2, vy: Math.sin(player.angle) * 4.2, fuse: 0.55 });
+    setMessage(ABILITY[name]); blip(520, 0.14, 0.05, 'triangle');
+  }
+  for (const s of smokes) s.life -= dt;
+  smokes = smokes.filter(s => s.life > 0);
+  for (const g of grenades) {
+    g.fuse -= dt;
+    if (!tallSolid(g.x + g.vx, g.y + g.vy)) { g.x += g.vx; g.y += g.vy; } else { g.vx *= -0.4; g.vy *= -0.4; }
+    if (g.fuse <= 0) {
+      hear(g.x, g.y, 330, player); trauma = Math.min(1, trauma + 0.22); blip(70, 0.3, 0.09, 'sawtooth');
+      for (const b of bots) if (!b.dead && Math.hypot(b.x - g.x, b.y - g.y) < 86 && los(g.x, g.y, b.x, b.y))
+        damage(b, 48, player);
+      for (let i = 0; i < 26; i++) particles.push({ x: g.x, y: g.y,
+        vx: (Math.random() - .5) * 7, vy: (Math.random() - .5) * 7, life: 22, color: i % 3 ? '#ffb35c' : '#ff5468' });
+    }
+  }
+  grenades = grenades.filter(g => g.fuse > 0);
+  // Heal ability (E): one charge, refilled by medkit loot. Audible, like reload.
+  if (keys.e && player.healCharges > 0 && player.hp < player.maxhp && player.healing <= 0 && !player.downed) {
+    keys.e = false; player.healCharges--; player.healing = 1.2;
+    hear(player.x, player.y, 90, player); setMessage('HEALING — stay still');
+  }
+  if (player.healing > 0) { player.healing -= dt;
+    if (player.healing <= 0) { player.hp = Math.min(player.maxhp, player.hp + 45); setMessage('HEALED'); } }
+  // Revive teammate: hold F beside them.
+  if (ally && ally.downed && keys.f && !player.downed
+      && Math.hypot(ally.x - player.x, ally.y - player.y) < 44) {
+    ally.revive += dt;
+    if (ally.revive >= 2.5) { ally.downed = false; ally.hp = 45; ally.revive = 0; setMessage('TEAMMATE REVIVED'); }
+  } else if (ally && ally.downed) ally.revive = Math.max(0, ally.revive - dt * 0.5);
+  if (keys.t && player.reloading <= 0 && player.ammo < player.mag) {
+    keys.t = false; player.reloading = 1.6; hear(player.x, player.y, 120, player); setMessage('RELOADING'); blip(320, 0.12, 0.04);
+  }
+  // Auto-fire: no fire button. Enemy inside the red weapon cone (narrower and
+  // shorter than the flashlight cone) is shot automatically.
+  if (!player.downed && player.healing <= 0 && player.cooldown <= 0 && player.reloading <= 0 && player.ammo > 0) {
+    const focus = player.cls.name === 'SNIPER' && player.abilityTimer > 0;
+    const weaponView = { x: player.x, y: player.y, angle: player.angle,
+      cls: { cone: player.cls.cone * 2 / 3, range: player.cls.range * (focus ? 1.05 : 0.72) } };
+    const targets = bots.filter(b => !b.dead && inCone(weaponView, b))
+      .sort((a, b) => Math.hypot(a.x - player.x, a.y - player.y) - Math.hypot(b.x - player.x, b.y - player.y));
+    if (targets.length) {
+      shoot(player, targets[0]); player.cooldown = 1 / player.cls.rate; player.ammo--;
+      player.flash = 0.06; trauma = Math.min(1, trauma + 0.05);
+      if (player.ammo === 0) { player.reloading = 1.6; hear(player.x, player.y, 120, player); blip(320, 0.12, 0.04); }
+    }
+  }
+  player.flash = Math.max(0, player.flash - dt);
+  // Explored fog
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const x = c * TILE + 16, y = r * TILE + 16;
+    if (Math.hypot(x - player.x, y - player.y) < player.cls.range
+        && inCone(player, { x, y })) explored.add(c + ',' + r);
+  }
+  // Loot + exit
+  for (const l of loot) if (!l.taken && Math.hypot(l.x - player.x, l.y - player.y) < 20) {
+    l.taken = true;
+    if (l.kind === 'MEDKIT') { player.healCharges = Math.min(2, player.healCharges + 1); player.hp = Math.min(player.maxhp, player.hp + 25); }
+    if (l.kind === 'ARMOR') player.hp = Math.min(player.maxhp, player.hp + 40);
+    if (l.kind === 'AMMO') player.cls = { ...player.cls, dmg: player.cls.dmg + 3 };
+    if (l.kind === 'SHIELD') player.hp = Math.min(player.maxhp + 30, player.hp + 30);
+    if (l.kind === 'ENHANCER') player.cls = { ...player.cls, range: player.cls.range + 40 };
+    setMessage(l.kind + ' PICKED UP'); blip(660, 0.1, 0.04, 'sine');
+  }
+  for (const core of intel) if (!core.taken && Math.hypot(core.x - player.x, core.y - player.y) < 22) {
+    core.taken = true; intelGot++; hear(player.x, player.y, 170, player);
+    setMessage(`INTEL CORE ${intelGot}/${intel.length} — pickup was loud`, 3); blip(520, 0.16, 0.05, 'sine');
+  }
+  if (!player.downed && Math.hypot(exit.x - player.x, exit.y - player.y) < 22) {
+    if (mode === 'elimination' && kills < bots.length) setMessage(`ELIMINATION — ${bots.length - kills} guards left`, 1.2);
+    else if (mode !== 'elimination' && intelGot < intel.length) setMessage(`EXIT LOCKED — intel cores ${intelGot}/${intel.length}`, 1.2);
+    else { state = 'win'; setMessage(`EXTRACTED — ${kills}/${bots.length} guards down, ${Math.round(time)}s. Press R`, 99); }
+  }
+  // Zone
+  zone.timer += dt;
+  if (zone.timer > 25 && zone.target > 170) { zone.timer = 0; zone.target -= 110; setMessage('ZONE CLOSING'); }
+  zone.r += (zone.target - zone.r) * dt * 0.08;
+  if (Math.hypot(player.x - zone.x, player.y - zone.y) > zone.r && !player.downed) {
+    player.hp -= dt * 6;
+    if (player.hp <= 0 && ally && !ally.dead && !ally.downed) { player.hp = 0; player.downed = true; player.bleed = 25; setMessage('DOWN IN THE ZONE', 4); }
+    else if (player.hp <= 0) { player.dead = true; state = 'dead'; setMessage('SIGNAL LOST — press R to redeploy', 99); }
+  }
+  // Teammate: follows behind the player, auto-fires at guards in its cone,
+  // runs to revive the player when down.
+  if (ally && !ally.dead && !ally.downed) {
+    ally.cooldown -= dt;
+    if (ally.reloading > 0) { ally.reloading -= dt; if (ally.reloading <= 0) ally.ammo = ally.mag; }
+    const foes = bots.filter(b => !b.dead && inCone(ally, b));
+    let dest = null;
+    if (player.downed) dest = { x: player.x, y: player.y };
+    else if (Math.hypot(player.x - ally.x, player.y - ally.y) > 74)
+      dest = { x: player.x - Math.cos(player.angle) * 52, y: player.y - Math.sin(player.angle) * 52 };
+    if (foes.length) {
+      const t = foes[0];
+      ally.angle = Math.atan2(t.y - ally.y, t.x - ally.x);
+      if (ally.cooldown <= 0 && ally.reloading <= 0 && ally.ammo > 0) {
+        shoot(ally, t); ally.cooldown = 1 / ally.cls.rate; ally.ammo--;
+        if (ally.ammo === 0) ally.reloading = 1.6;
+      }
+    } else if (dest) ally.angle = Math.atan2(dest.y - ally.y, dest.x - ally.x);
+    ally.moveState = dest && Math.hypot(dest.x - ally.x, dest.y - ally.y) > (player.downed ? 30 : 16) ? 'walk' : 'idle';
+    if (dest && Math.hypot(dest.x - ally.x, dest.y - ally.y) > (player.downed ? 30 : 16)) {
+      ally.repath -= dt;
+      if (ally.repath <= 0) { ally.path = findPath(ally.x, ally.y, dest.x, dest.y); ally.repath = 0.7; }
+      const node = ally.path && ally.path.length > 1 ? ally.path[1] : dest;
+      const ang = Math.atan2(node.y - ally.y, node.x - ally.x);
+      moveActor(ally, Math.cos(ang) * ally.cls.speed * 60 * 0.92 * dt, Math.sin(ang) * ally.cls.speed * 60 * 0.92 * dt);
+      ally.stepTimer -= dt;
+      if (ally.stepTimer <= 0) { ally.stepTimer = 0.55; emitRipple(ally.x, ally.y, 60, '90,255,170'); }
+    }
+    if (player.downed && Math.hypot(player.x - ally.x, player.y - ally.y) < 40) {
+      player.revive += dt;
+      if (player.revive >= 2.5) { player.downed = false; player.hp = 40; player.revive = 0; setMessage('REVIVED BY TEAMMATE'); }
+    }
+  }
+  // Bots
+  for (const b of bots) {
+    if (b.dead) { b.moveState = 'idle'; continue; }
+    b.cooldown -= dt; b.burstPause = Math.max(0, b.burstPause - dt);
+    if (b.reloading > 0) { b.reloading -= dt; if (b.reloading <= 0) b.ammo = b.mag; }
+    const visibleTargets = [player, ally].filter(t => t && !t.dead && !t.downed && inCone(b, t));
+    const target = visibleTargets.sort((x, y) =>
+      Math.hypot(x.x - b.x, x.y - b.y) - Math.hypot(y.x - b.x, y.y - b.y))[0] || null;
+    const seesPlayer = !!target;
+    if (seesPlayer) { b.alert = 1; b.heard = { x: target.x, y: target.y }; b.seen = 2; b.react = Math.min(1, b.react + dt); }
+    else { b.seen = Math.max(0, b.seen - dt); b.react = Math.max(0, b.react - dt * 0.7); }
+    if (Math.hypot(b.x - zone.x, b.y - zone.y) > zone.r) { b.hp -= dt * 6; if (b.hp <= 0) b.dead = true; }
+    let dest = null, speedMul = 0.55;
+    if (b.hp < b.maxhp * 0.3 && b.seen > 0 && target) { // retreat from the shooter
+      dest = { x: Math.max(48, Math.min(W - 48, b.x + (b.x - target.x))),
+               y: Math.max(48, Math.min(H - 48, b.y + (b.y - target.y))) };
+      if (solid(dest.x, dest.y)) dest = b.wp || dest;
+      speedMul = 0.95;
+    } else if (b.seen > 0) { dest = b.heard; speedMul = 0.8; }
+    else if (b.heard) { dest = b.heard; speedMul = 0.75; b.heardAge = (b.heardAge || 0) + dt; if (b.heardAge > 6) { b.heard = null; b.heardAge = 0; } }
+    else {
+      if (!b.wp || Math.hypot(b.wp.x - b.x, b.wp.y - b.y) < 14) pickWaypoint(b);
+      dest = b.wp;
+    }
+    b.moveState = 'idle';
+    if (dest) {
+      const d = Math.hypot(dest.x - b.x, dest.y - b.y);
+      if (d > 26 || b.seen === 0) {
+        b.moveState = speedMul > 0.7 ? 'sprint' : 'walk';
+        // Path around walls/furniture instead of sticking on them; direct
+        // steering only with clear line of sight.
+        let node = dest;
+        if (!los(b.x, b.y, dest.x, dest.y)) {
+          b.repath -= dt;
+          if (b.repath <= 0) { b.path = findPath(b.x, b.y, dest.x, dest.y); b.repath = 0.8; }
+          if (b.path && b.path.length > 1) node = b.path[1];
+        }
+        const ang = Math.atan2(node.y - b.y, node.x - b.x);
+        const face = b.seen > 0 && target ? Math.atan2(target.y - b.y, target.x - b.x) : ang;
+        b.angle += ((face - b.angle + Math.PI * 3) % (Math.PI * 2) - Math.PI) * Math.min(1, dt * 5);
+        moveActor(b, Math.cos(ang) * b.cls.speed * 60 * speedMul * dt, Math.sin(ang) * b.cls.speed * 60 * speedMul * dt);
+        b.stepTimer -= dt;
+        if (b.stepTimer <= 0) { b.stepTimer = 0.55; if (Math.hypot(b.x - player.x, b.y - player.y) < 340) emitRipple(b.x, b.y, 110 * b.cls.noise, '255,190,90'); }
+      } else if (b.heard && b.seen === 0) b.heard = null;
+    }
+    if (seesPlayer && target && b.react > 0.45 && b.cooldown <= 0 && b.burstPause <= 0 && b.reloading <= 0) {
+      shoot(b, target); b.cooldown = 1 / b.cls.rate * 1.6; b.burst++; b.ammo--;
+      if (b.burst >= 4) { b.burst = 0; b.burstPause = 0.9; }
+      if (b.ammo <= 0) { b.reloading = 1.9;
+        if (Math.hypot(b.x - player.x, b.y - player.y) < 320) emitRipple(b.x, b.y, 120, '255,190,90'); }
+    }
+    b.alert = Math.max(0, b.alert - dt * 0.08);
+  }
+  // Bullets
+  for (const bl of bullets) {
+    bl.x += bl.vx * dt * 60; bl.y += bl.vy * dt * 60; bl.life -= dt * 60;
+    if (tallSolid(bl.x, bl.y)) bl.life = 0;
+    const targets = bl.from.team === 'enemy' ? [player, ally].filter(Boolean) : bots;
+    for (const t of targets) if (!t.dead && Math.hypot(t.x - bl.x, t.y - bl.y) < t.radius + 3) {
+      damage(t, bl.dmg, bl.from); bl.life = 0;
+    }
+  }
+  bullets = bullets.filter(b => b.life > 0);
+  for (const r of ripples) { r.age += dt; r.r = 4 + (r.max - 4) * Math.min(1, r.age / 0.9); r.a = 0.95 * Math.max(0, 1 - r.age / r.life); }
+  ripples = ripples.filter(r => r.age < r.life);
+  for (const m of soundMarks) m.life -= dt;
+  soundMarks = soundMarks.filter(m => m.life > 0);
+  for (const p of particles) { p.x += p.vx; p.y += p.vy; p.life--; }
+  particles = particles.filter(p => p.life > 0);
+}
+
+function conePath(a) {
+  ctx.beginPath();
+  ctx.moveTo(a.x, a.y);
+  const steps = 120;
+  let prevD = null;
+  for (let i = 0; i <= steps; i++) {
+    const ang = a.angle - a.cls.cone / 2 + a.cls.cone * i / steps;
+    const d = rayDist(a.x, a.y, ang, a.cls.range);
+    if (prevD !== null && Math.abs(d - prevD) > 42) ctx.lineTo(a.x, a.y);
+    ctx.lineTo(a.x + Math.cos(ang) * d, a.y + Math.sin(ang) * d);
+    prevD = d;
+  }
+  ctx.closePath();
+}
+function drawActor(a) {
+  ctx.save();
+  ctx.translate(a.x, a.y);
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.beginPath(); ctx.ellipse(3, 7, 15, 8, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.rotate(a.angle);
+  const scale = a.cls.name === 'TANK' ? 1.55 : 1.35;
+  ctx.scale(scale, scale);
+  // Team read first: player cyan/green, enemies red — never same-colour blobs.
+  const c = a.dead ? '#3a4149' : (a.team !== 'enemy' ? '#37e08b' : '#ff4658');
+  const uniform = a.dead ? '#2a2f36' : (a.team !== 'enemy' ? '#2e3d33' : '#4d2a2e');
+  if (a.team === 'enemy' && !a.dead) { // red danger outline
+    ctx.strokeStyle = 'rgba(255,70,88,0.85)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(0, 0, 13.5, 0, Math.PI * 2); ctx.stroke();
+  }
+  const rr = (x, y, w, h, r, col) => { ctx.fillStyle = col; ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill(); };
+  // legs + boots, stepping when moving (moveState set by update)
+  const step = a.moveState && a.moveState !== 'idle' ? Math.sin(time * 11 + (a.isPlayer ? 0 : a.x)) * 3.2 : 0;
+  for (const [ly, ph] of [[-4.5, step], [4.5, -step]]) {
+    ctx.strokeStyle = '#1e262e'; ctx.lineWidth = 4.6; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(-3, ly); ctx.lineTo(-7 + ph, ly * 1.25); ctx.stroke();
+    rr(-10.5 + ph, ly * 1.25 - 2, 6.5, 4, 2, '#11161c');
+  }
+  // backpack
+  rr(-11.5, -5.5, 6.5, 11, 3, '#1c232c');
+  rr(-10.5, -3.8, 4, 7.6, 2, '#2a333f'); ctx.fillStyle = c; ctx.fillRect(-10.5, -1, 4, 2);
+  // torso / vest
+  rr(-8, -9, 16, 18, 7, uniform);
+  rr(-5, -6.5, 11, 13, 5, '#232c36');
+  ctx.fillStyle = c; ctx.fillRect(-5, -1.6, 11, 3.2);
+  // vest pouches + radio + class stripe
+  for (const py of [-5.5, 3.5]) rr(0, py, 5, 4.6, 1.2, '#313d49');
+  ctx.fillStyle = a.cls.color; ctx.fillRect(-5, -6.5, 2.2, 13);
+  ctx.fillStyle = '#0d1117'; ctx.fillRect(4.5, -8.6, 3, 4);
+  // shoulder pads
+  for (const sy of [-9.5, 9.5]) {
+    ctx.fillStyle = uniform;
+    ctx.beginPath(); ctx.ellipse(1, sy, 4.6, 3.4, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = c;
+    ctx.beginPath(); ctx.arc(1, sy, 1.4, 0, Math.PI * 2); ctx.fill();
+  }
+  // arms to the gun
+  ctx.strokeStyle = uniform; ctx.lineWidth = 4.6; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(3, -9); ctx.lineTo(13, -2.5); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(3, 9); ctx.lineTo(10, 3); ctx.stroke();
+  ctx.fillStyle = '#e0b48c';
+  ctx.beginPath(); ctx.arc(13.5, -2.5, 2.4, 0, Math.PI * 2); ctx.arc(10.5, 3, 2.4, 0, Math.PI * 2); ctx.fill();
+  // gun by class
+  const gunLen = { SNIPER: 30, TANK: 20, AMBUSHER: 16, TROOPER: 21, SCOUT: 18 }[a.cls.name];
+  const gunW = a.cls.name === 'TANK' ? 5 : a.cls.name === 'AMBUSHER' ? 4.6 : 3.4;
+  rr(6, -gunW / 2, gunLen, gunW, 1.6, '#14181e');
+  rr(6 + gunLen * 0.55, -gunW / 2 - 1, 5, gunW + 2, 1.6, '#232a33');
+  ctx.fillStyle = '#0b0e12'; ctx.fillRect(6 + gunLen - 2, -1, 3.4, 2);
+  if (a.cls.name === 'SNIPER') { ctx.fillStyle = c; ctx.beginPath(); ctx.arc(17, 0, 2.2, 0, Math.PI * 2); ctx.fill(); }
+  // magazine, sight, suppressor, laser dot line stub
+  rr(11, gunW / 2 - 0.5, 4, 5.5, 1.2, '#1d242e');
+  rr(13, -gunW / 2 - 2.6, 6, 2.4, 1, '#232a33');
+  ctx.fillStyle = c; ctx.fillRect(15.5, -gunW / 2 - 2.2, 1.6, 1.6);
+  rr(6 + gunLen, -1.7, 5, 3.4, 1.4, '#1a2029');
+  // head: face + helmet shell over the back half
+  ctx.fillStyle = '#e8c39a';
+  ctx.beginPath(); ctx.arc(1.5, 0, 5.6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = a.dead ? '#3a4149' : '#26313d';
+  ctx.beginPath(); ctx.arc(0.5, 0, 6.2, Math.PI * 0.55, Math.PI * 1.45); ctx.fill();
+  ctx.fillStyle = c;
+  ctx.beginPath(); ctx.arc(0.5, 0, 6.2, Math.PI * 0.92, Math.PI * 1.08); ctx.fill();
+  // visor / night-vision band across the face, team-coloured
+  ctx.strokeStyle = a.dead ? '#39424c' : c; ctx.lineWidth = 2.6; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.arc(1.5, 0, 4.6, -0.85, 0.85); ctx.stroke();
+  ctx.fillStyle = '#0d1117';
+  ctx.beginPath(); ctx.arc(5.4, -2.6, 1.5, 0, Math.PI * 2); ctx.arc(5.4, 2.6, 1.5, 0, Math.PI * 2); ctx.fill();
+  // ear muffs
+  ctx.fillStyle = '#1c232c';
+  ctx.beginPath(); ctx.arc(0, -6, 2.2, 0, Math.PI * 2); ctx.arc(0, 6, 2.2, 0, Math.PI * 2); ctx.fill();
+  if (!a.isPlayer && !a.dead) {
+    ctx.fillStyle = '#ff4658';
+    ctx.beginPath(); ctx.arc(-3.5, 0, 2, 0, Math.PI * 2); ctx.fill();
+  }
+  if (a.isPlayer && a.knifeSwing > 0) { // visible blade arc, still inside the rotated frame
+    const t = 1 - a.knifeSwing / 0.24, sweep = -1.15 + t * 2.3;
+    ctx.strokeStyle = 'rgba(220,240,255,0.28)'; ctx.lineWidth = 9; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.arc(0, 0, 25, -1.15, sweep); ctx.stroke();
+    ctx.save(); ctx.rotate(sweep);
+    ctx.fillStyle = '#dfeaf2'; ctx.beginPath();
+    ctx.moveTo(13, -1.6); ctx.lineTo(30, 0); ctx.lineTo(13, 1.6); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#14181e'; ctx.fillRect(8, -2, 6, 4);
+    ctx.restore();
+  }
+  ctx.restore();
+  if (a.isPlayer && !a.dead && state === 'play'
+      && bots.some(b => !b.dead && !b.downed && Math.hypot(b.x - a.x, b.y - a.y) < 46
+        && los(a.x, a.y, b.x, b.y))) {
+    ctx.fillStyle = '#ffd76a'; ctx.font = 'bold 11px monospace'; ctx.textAlign = 'center';
+    ctx.fillText('V — KNIFE', a.x, a.y - 30);
+  }
+  if (!a.dead) {
+    if (a.team !== 'player') { // player bar is drawn above darkness in screen space
+      ctx.fillStyle = 'rgba(10,14,18,0.85)'; ctx.fillRect(a.x - 13, a.y - 21, 26, 5);
+      ctx.fillStyle = a.team === 'ally' ? '#37e08b' : '#ff5468';
+      ctx.fillRect(a.x - 13, a.y - 21, 26 * Math.max(0, Math.min(1, a.hp / a.maxhp)), 5);
+    }
+
+    if (a.team === 'ally') {
+      const label = a.downed ? 'DOWN — HOLD F' : 'ALLY';
+      ctx.font = 'bold 9px monospace';
+      const lw = ctx.measureText(label).width + 10;
+      ctx.fillStyle = 'rgba(5,12,9,0.82)';
+      ctx.beginPath(); ctx.roundRect(a.x - lw / 2, a.y - 36, lw, 13, 4); ctx.fill();
+      ctx.strokeStyle = 'rgba(55,224,139,0.55)'; ctx.lineWidth = 1; ctx.stroke();
+      ctx.fillStyle = '#9dffc9'; ctx.textAlign = 'center';
+      ctx.fillText(label, a.x, a.y - 26);
+    }
+    if (a.team === 'enemy' && a.alert > 0.5) {
+      ctx.fillStyle = '#ffd76a'; ctx.font = 'bold 15px monospace';
+      ctx.fillText(a.seen > 0 ? '!' : '?', a.x + 18, a.y - 26);
+    }
+  }
+}
+function draw() {
+  trauma = Math.max(0, trauma - 0.02);
+  const shake = trauma * trauma * 10;
+  camX = Math.max(0, Math.min(W - W / ZOOM, player.x - W / ZOOM / 2));
+  camY = Math.max(0, Math.min(H - H / ZOOM, player.y - H / ZOOM / 2));
+  ctx.save();
+  ctx.scale(ZOOM, ZOOM);
+  ctx.translate(-camX + Math.sin(time * 47) * shake / ZOOM, -camY + Math.cos(time * 39) * shake / ZOOM);
+  ctx.fillStyle = '#05070a'; ctx.fillRect(camX - 20, camY - 20, W / ZOOM + 40, H / ZOOM + 40);
+  // Floor (explored dim, visible bright handled by light pass)
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const x = c * TILE, y = r * TILE;
+    // Room materials: bathroom blue-grey tile (top right), kitchen checker
+    // (bottom left), bedroom carpet (bottom right), warm wood elsewhere.
+    if (c >= 21 && r <= 7) {
+      ctx.fillStyle = (c + r) % 2 ? '#4c5a63' : '#54646e'; ctx.fillRect(x, y, TILE, TILE);
+      ctx.strokeStyle = 'rgba(20,28,34,0.6)'; ctx.lineWidth = 1; ctx.strokeRect(x + .5, y + .5, TILE - 1, TILE - 1);
+    } else if (c <= 9 && r >= 13) {
+      ctx.fillStyle = (c + r) % 2 ? '#8b8d88' : '#3c4043'; ctx.fillRect(x, y, TILE, TILE);
+    } else if (c >= 16 && r >= 13) {
+      ctx.fillStyle = (c * 7 + r * 3) % 3 ? '#4a3a52' : '#52405c'; ctx.fillRect(x, y, TILE, TILE);
+      ctx.fillStyle = 'rgba(255,230,200,0.05)'; ctx.fillRect(x, y, TILE, 3);
+    } else {
+      const plank = (r * 2 + ((c + r) % 2)) % 4;
+      ctx.fillStyle = ['#7a5638', '#6f4e32', '#835f3d', '#654628'][plank];
+      ctx.fillRect(x, y, TILE, TILE);
+      ctx.fillStyle = 'rgba(40,22,10,0.55)'; ctx.fillRect(x, y + TILE - 2, TILE, 2);
+      ctx.fillStyle = 'rgba(40,22,10,0.28)'; ctx.fillRect(x + ((c * 13 + r * 7) % 24), y, 1.5, TILE);
+      ctx.fillStyle = 'rgba(255,210,150,0.07)'; ctx.fillRect(x, y + 5 + (c * 5 + r * 3) % 18, TILE, 2);
+    }
+    if (MAP[r][c] === 'D') { // open doorway: threshold + swung door panel
+      ctx.fillStyle = '#2a1d12'; ctx.fillRect(x, y, TILE, TILE);
+      ctx.fillStyle = '#8a5f36'; ctx.fillRect(x + 2, y + 2, 7, TILE - 4);
+      ctx.fillStyle = '#c9a44a'; ctx.beginPath(); ctx.arc(x + 7, y + TILE / 2, 2, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+  // Room tints + props (depot / lab / hangar zones)
+  const zones = [[1,1,9,7,'rgba(70,120,160,0.10)'],[11,1,10,7,'rgba(160,120,70,0.10)'],
+                 [1,9,12,8,'rgba(90,160,110,0.08)'],[16,9,13,8,'rgba(150,90,160,0.08)']];
+  for (const [c,r,w,h,col] of zones) { ctx.fillStyle = col; ctx.fillRect(c*TILE, r*TILE, w*TILE, h*TILE); }
+  // Interior furniture: sofa, dining table, round rug, bed, desk, tub, kitchen counter
+  const rr = (x, y, w, h, rad, col) => { ctx.fillStyle = col; ctx.beginPath(); ctx.roundRect(x, y, w, h, rad); ctx.fill(); };
+  const shadow = (x, y, w, h) => rr(x + 4, y + 6, w, h, 8, 'rgba(0,0,0,0.35)');
+  // round rug (living room, left)
+  ctx.fillStyle = '#2e6f6a'; ctx.beginPath(); ctx.arc(215, 455, 52, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#d8c49a'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(215, 455, 44, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = '#7a3b4f'; ctx.beginPath(); ctx.arc(215, 455, 26, 0, Math.PI * 2); ctx.fill();
+  // living-room rug + coffee table + plant + bookshelf
+  rr(118, 158, 150, 96, 10, '#5d3a4a');
+  rr(126, 166, 134, 80, 8, '#6e4658');
+  ctx.strokeStyle = '#d8c49a'; ctx.lineWidth = 2; ctx.strokeRect(134, 174, 118, 64);
+  shadow(168, 188, 52, 30); rr(168, 188, 52, 30, 5, '#5d4028');
+  rr(184, 196, 20, 14, 2, '#8a4a3a'); rr(188, 199, 12, 8, 1, '#d8c49a');
+  for (const [plx, ply] of [[70, 70], [300, 215], [880, 90], [90, 430]]) {
+    ctx.fillStyle = '#7a4630'; ctx.beginPath(); ctx.arc(plx, ply, 10, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#2f6b3a';
+    for (let i = 0; i < 7; i++) {
+      const a2 = i / 7 * Math.PI * 2;
+      ctx.beginPath(); ctx.ellipse(plx + Math.cos(a2) * 9, ply + Math.sin(a2) * 9, 9, 4.5, a2, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = '#3f8a4c'; ctx.beginPath(); ctx.arc(plx, ply, 6, 0, Math.PI * 2); ctx.fill();
+  }
+  shadow(40, 150, 26, 92); rr(40, 150, 26, 92, 4, '#4a3320');
+  for (let i = 0; i < 12; i++) rr(45, 156 + i * 7, 16, 5, 1, ['#8a4a3a','#3a6a8a','#c9a44a','#4a7a5a'][i % 4]);
+  // sofa with cushions + arms
+  shadow(105, 95, 110, 46); rr(105, 95, 110, 46, 10, '#9a5a44');
+  rr(112, 102, 46, 32, 7, '#b06a50'); rr(162, 102, 46, 32, 7, '#a8624a');
+  rr(100, 92, 16, 52, 7, '#7e4634'); rr(204, 92, 16, 52, 7, '#7e4634');
+  rr(140, 108, 20, 20, 5, '#d8c49a');
+  // dining table + chairs + plates
+  shadow(655, 105, 110, 62); rr(655, 105, 110, 62, 6, '#5d4028');
+  rr(663, 113, 94, 46, 4, '#77552f');
+  for (const [cx, cy] of [[672,92],[712,92],[672,172],[712,172]]) rr(cx, cy, 24, 16, 4, '#4a3320');
+  for (const [px, py] of [[688,128],[732,128],[688,148],[732,148]]) {
+    ctx.fillStyle = '#e8e2d4'; ctx.beginPath(); ctx.arc(px, py, 8, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#b8ab90'; ctx.beginPath(); ctx.arc(px, py, 4.5, 0, Math.PI * 2); ctx.fill();
+  }
+  // bed: frame, blanket, pillows
+  shadow(705, 445, 120, 70); rr(705, 445, 120, 70, 8, '#4a3320');
+  rr(712, 452, 106, 56, 6, '#31556e'); rr(712, 478, 106, 30, 6, '#27465c');
+  rr(718, 456, 30, 20, 6, '#e8e2d4'); rr(756, 456, 30, 20, 6, '#ded4c2');
+  // desk + monitor + chair
+  shadow(435, 95, 100, 44); rr(435, 95, 100, 44, 5, '#5d4028');
+  rr(468, 102, 34, 24, 3, '#10151c'); rr(471, 105, 28, 18, 2, '#3f7f9f');
+  rr(472, 146, 26, 22, 6, '#333c46');
+  // bathtub: oval shell + water
+  shadow(425, 515, 110, 52);
+  ctx.fillStyle = '#cfd6d2'; ctx.beginPath(); ctx.ellipse(480, 541, 55, 26, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#7fb3b0'; ctx.beginPath(); ctx.ellipse(480, 541, 45, 18, 0, 0, Math.PI * 2); ctx.fill();
+  // kitchen counter + stove (bottom left)
+  shadow(105, 545, 130, 40); rr(105, 545, 130, 40, 5, '#8a8f8c');
+  for (const [sx, sy] of [[130,565],[158,565]]) {
+    ctx.fillStyle = '#22262a'; ctx.beginPath(); ctx.arc(sx, sy, 11, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#555c60'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(sx, sy, 6, 0, Math.PI * 2); ctx.stroke();
+  }
+  rr(195, 553, 32, 24, 4, '#5f6a6e');
+  // floor lamps with warm pools
+  for (const [lx, ly] of [[255, 150], [640, 470], [395, 300]]) {
+    const lg = ctx.createRadialGradient(lx, ly, 2, lx, ly, 70);
+    lg.addColorStop(0, 'rgba(255,180,100,0.20)'); lg.addColorStop(1, 'rgba(255,190,110,0)');
+    ctx.fillStyle = lg; ctx.beginPath(); ctx.arc(lx, ly, 70, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#f2d8a0'; ctx.beginPath(); ctx.arc(lx, ly, 7, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#8a6a3a'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(lx, ly, 10, 0, Math.PI * 2); ctx.stroke();
+  }
+  // Wall art, TV, rugs and shelves: every room reads as a different place,
+  // including the ones outside the cone.
+  const painting = (x, y, w, h, col) => { rr(x, y, w, h, 2, '#3a2a18'); rr(x + 3, y + 3, w - 6, h - 6, 1, col);
+    ctx.fillStyle = 'rgba(255,240,210,0.5)'; ctx.beginPath(); ctx.arc(x + w * 0.68, y + h * 0.36, h * 0.16, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(20,30,40,0.55)'; ctx.beginPath(); ctx.moveTo(x + 3, y + h - 3); ctx.lineTo(x + w * 0.45, y + h * 0.45); ctx.lineTo(x + w - 3, y + h - 3); ctx.closePath(); ctx.fill(); };
+  painting(700, 36, 64, 40, '#7fa6b8'); painting(120, 288, 56, 36, '#b87f5a');
+  painting(560, 292, 60, 38, '#6a8a6e'); painting(760, 548, 66, 42, '#8a6a9a');
+  // TV on a stand (top-right living corner) with a dim blue screen
+  shadow(838, 44, 84, 22); rr(838, 44, 84, 22, 3, '#4a3320');
+  rr(842, 34, 76, 26, 3, '#0d1420'); rr(846, 37, 68, 20, 2, '#2e5a74');
+  ctx.fillStyle = 'rgba(180,225,255,0.75)'; ctx.fillRect(852, 41, 26, 3); ctx.fillRect(852, 47, 40, 3);
+  // patterned rugs: dining (top right), centre hall, bedroom (bottom right)
+  const rug = (x, y, w, h, base, trim) => { rr(x, y, w, h, 8, base); ctx.strokeStyle = trim; ctx.lineWidth = 2.5; ctx.strokeRect(x + 7, y + 7, w - 14, h - 14);
+    ctx.strokeStyle = 'rgba(255,240,210,0.28)'; ctx.lineWidth = 1.5;
+    for (let i = 1; i < 4; i++) { ctx.beginPath(); ctx.moveTo(x + w * i / 4, y + 10); ctx.lineTo(x + w * i / 4, y + h - 10); ctx.stroke(); } };
+  rug(630, 82, 170, 112, '#5a3d4e', '#d8c49a');
+  rug(392, 262, 176, 118, '#33504e', '#c9a44a');
+  rug(672, 412, 190, 128, '#46345a', '#d8b8d8');
+  rug(70, 408, 150, 104, '#4e4630', '#d8c49a');
+  // floor cushions + low shelf with bottles (centre-right)
+  for (const [cx, cy, col] of [[610, 300, '#b06a50'], [648, 330, '#5a7a8a'], [862, 300, '#7a5a8a'], [250, 540, '#5a8a6a']]) {
+    ctx.fillStyle = col; ctx.beginPath(); ctx.ellipse(cx, cy, 17, 13, 0.4, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,240,210,0.5)'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.ellipse(cx, cy, 11, 8, 0.4, 0, Math.PI * 2); ctx.stroke();
+  }
+  shadow(880, 150, 34, 96); rr(880, 150, 34, 96, 4, '#4a3320');
+  for (let i = 0; i < 8; i++) rr(887, 157 + i * 11, 20, 7, 2, ['#7a4a3a','#3a6a7a','#c9a44a','#4a7a5a'][i % 4]);
+  // SE bedroom dressing: wardrobe, side table + lamp, plant, laundry basket
+  shadow(858, 428, 66, 30); rr(858, 428, 66, 30, 4, '#4a3320');
+  rr(864, 434, 24, 18, 2, '#5d4028'); rr(894, 434, 24, 18, 2, '#5d4028');
+  ctx.fillStyle = '#c9a44a'; ctx.fillRect(889, 440, 2, 7); ctx.fillRect(894, 440, 2, 7);
+  shadow(640, 520, 44, 34); rr(640, 520, 44, 34, 4, '#5d4028');
+  rr(646, 526, 32, 10, 2, '#8a4a3a'); rr(650, 540, 24, 8, 2, '#d8c49a');
+  ctx.fillStyle = '#7a4630'; ctx.beginPath(); ctx.arc(900, 540, 11, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#2f6b3a';
+  for (let i = 0; i < 7; i++) { const a2 = i / 7 * Math.PI * 2;
+    ctx.beginPath(); ctx.ellipse(900 + Math.cos(a2) * 10, 540 + Math.sin(a2) * 10, 9, 4.5, a2, 0, Math.PI * 2); ctx.fill(); }
+  rr(596, 452, 36, 26, 5, '#6a7a86'); rr(602, 446, 24, 12, 4, '#9fb2c0');
+  const seg = ctx.createRadialGradient(812, 470, 3, 812, 470, 86);
+  seg.addColorStop(0, 'rgba(255,190,110,0.30)'); seg.addColorStop(1, 'rgba(255,190,110,0)');
+  ctx.fillStyle = seg; ctx.beginPath(); ctx.arc(812, 470, 86, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#f2d8a0'; ctx.beginPath(); ctx.arc(812, 470, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#8a6a3a'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(812, 470, 9, 0, Math.PI * 2); ctx.stroke();
+  // moonlight window pools on the floor (right rooms)
+  for (const [wx, wy] of [[700, 210], [820, 400], [470, 420]]) {
+    const wg = ctx.createRadialGradient(wx, wy, 4, wx, wy, 78);
+    wg.addColorStop(0, 'rgba(150,190,235,0.20)'); wg.addColorStop(1, 'rgba(150,190,235,0)');
+    ctx.fillStyle = wg; ctx.beginPath(); ctx.ellipse(wx, wy, 78, 46, 0.5, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.fillStyle = 'rgba(255,215,106,0.5)';
+  for (let i = 0; i < 26; i++) {
+    const x = ((i * 173) % 900) + 30, y = ((i * 211) % 580) + 30;
+    if (!solid(x, y)) ctx.fillRect(x, y, 3, 3);
+  }
+  for (const core of intel) if (!core.taken) {
+    const pulse = 1 + Math.sin(time * 5) * 0.18;
+    ctx.fillStyle = '#57d7ff'; ctx.beginPath(); ctx.arc(core.x, core.y, 9 * pulse, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#eaf6ff'; ctx.beginPath(); ctx.arc(core.x, core.y, 4, 0, Math.PI * 2); ctx.fill();
+    ctx.font = 'bold 9px monospace'; ctx.textAlign = 'center'; ctx.fillText('INTEL', core.x, core.y - 16);
+  }
+  // Exit + loot
+  const exitOpen = intelGot >= intel.length;
+  ctx.fillStyle = exitOpen ? '#175c3a' : '#123f2c';
+  ctx.fillRect(exit.x - 17, exit.y - 17, 34, 34);
+  ctx.strokeStyle = '#2eff9a'; ctx.lineWidth = 2.5; ctx.strokeRect(exit.x - 17, exit.y - 17, 34, 34);
+  if (exitOpen) { ctx.strokeStyle = `rgba(46,255,154,${0.45 + Math.sin(time * 5) * 0.3})`;
+    ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(exit.x, exit.y, 26 + Math.sin(time * 5) * 3, 0, Math.PI * 2); ctx.stroke(); }
+  ctx.fillStyle = '#baffd9'; ctx.font = 'bold 12px monospace'; ctx.textAlign = 'center';
+  ctx.fillText('EXIT', exit.x, exit.y + 4);
+  for (const l of loot) if (!l.taken && (inCone(player, l) || Math.hypot(l.x - player.x, l.y - player.y) < 80)) {
+    ctx.fillStyle = '#ffd76a'; ctx.font = 'bold 8px monospace'; ctx.fillText(l.kind, l.x, l.y - 13);
+    ctx.beginPath();
+    ctx.moveTo(l.x, l.y - 9); ctx.lineTo(l.x + 8, l.y); ctx.lineTo(l.x, l.y + 9); ctx.lineTo(l.x - 8, l.y);
+    ctx.closePath(); ctx.fill();
+  }
+  // Walls & crates
+  for (const [c, r] of walls) {
+    const wx = c * TILE, wy = r * TILE;
+    ctx.fillStyle = '#232b34'; ctx.fillRect(wx, wy, TILE, TILE);
+    ctx.fillStyle = '#2e3944'; ctx.fillRect(wx, wy, TILE, 9);
+    ctx.fillStyle = 'rgba(255,205,150,0.35)'; ctx.fillRect(wx, wy + TILE - 3, TILE, 3);
+    ctx.strokeStyle = 'rgba(10,14,18,0.7)'; ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(wx, wy + 16); ctx.lineTo(wx + TILE, wy + 16);
+    const off = (r % 2) * 16;
+    ctx.moveTo(wx + off, wy); ctx.lineTo(wx + off, wy + 16);
+    ctx.moveTo(wx + 16 - off, wy + 16); ctx.lineTo(wx + 16 - off, wy + TILE);
+    ctx.stroke();
+  }
+  for (const [c, r] of crates) {
+    if ((c * 3 + r * 5) % 3 === 0) { // planter cover
+      ctx.fillStyle = '#5d4030'; ctx.fillRect(c * TILE + 2, r * TILE + 6, TILE - 4, TILE - 10);
+      ctx.fillStyle = '#2f6b3a';
+      for (let i = 0; i < 5; i++) {
+        ctx.beginPath();
+        ctx.ellipse(c * TILE + 8 + i * 5, r * TILE + 12 + (i % 2) * 7, 7, 4, i, 0, Math.PI * 2); ctx.fill();
+      }
+      continue;
+    }
+    ctx.fillStyle = '#6b4d26'; ctx.fillRect(c * TILE + 2, r * TILE + 2, TILE - 4, TILE - 4);
+    ctx.strokeStyle = '#a87c3f'; ctx.lineWidth = 2;
+    ctx.strokeRect(c * TILE + 4, r * TILE + 4, TILE - 8, TILE - 8);
+    ctx.beginPath();
+    ctx.moveTo(c * TILE + 4, r * TILE + 4); ctx.lineTo(c * TILE + TILE - 4, r * TILE + TILE - 4);
+    ctx.moveTo(c * TILE + TILE - 4, r * TILE + 4); ctx.lineTo(c * TILE + 4, r * TILE + TILE - 4);
+    ctx.stroke();
+  }
+  // Sound ripples (visible through walls)
+  for (const r of ripples) {
+    ctx.strokeStyle = `rgba(${r.color},${r.a})`; ctx.lineWidth = 2.5; ctx.lineCap = 'round';
+    for (let k = 0; k < 3; k++) {
+      const a0 = k * Math.PI * 2 / 3 + r.max * 0.01;
+      ctx.beginPath(); ctx.arc(r.x, r.y, r.r, a0, a0 + 1.15); ctx.stroke();
+    }
+  }
+  // Guard cones are drawn after darkness (below), once.
+  // Player flashlight cone
+  conePath(player);
+  const grad = ctx.createRadialGradient(player.x, player.y, 10, player.x, player.y, player.cls.range);
+  grad.addColorStop(0, 'rgba(255,226,175,0.42)');
+  grad.addColorStop(0.55, 'rgba(255,180,95,0.26)');
+  grad.addColorStop(1, 'rgba(255,140,60,0.04)');
+  ctx.fillStyle = grad; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,230,160,0.35)'; ctx.lineWidth = 1.5; ctx.stroke();
+  // Red weapon cone (shorter than flashlight) + noise circle
+  ctx.beginPath(); ctx.moveTo(player.x, player.y);
+  let prevWD = null;
+  for (let i = 0; i <= 90; i++) {
+    const ang = player.angle - player.cls.cone / 3 + player.cls.cone * 2 / 3 * i / 90;
+    const d = rayDist(player.x, player.y, ang, player.cls.range * 0.72);
+    if (prevWD !== null && Math.abs(d - prevWD) > 42) ctx.lineTo(player.x, player.y);
+    ctx.lineTo(player.x + Math.cos(ang) * d, player.y + Math.sin(ang) * d);
+    prevWD = d;
+  }
+  ctx.closePath(); ctx.fillStyle = 'rgba(255,60,70,0.13)'; ctx.fill();
+  const noiseR = { idle: 18, sneak: 14, walk: 36, sprint: 62 }[player.moveState] || 36;
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(player.x, player.y, noiseR, 0, Math.PI * 2); ctx.stroke();
+  // Actors: bots only when in cone, near, or making noise
+  for (const b of bots) {
+    const visible = b.dead || inCone(player, b) || Math.hypot(b.x - player.x, b.y - player.y) < 90;
+    if (visible) drawActor(b);
+  }
+  if (ally && !ally.dead && !ally.downed) { conePath(ally); ctx.fillStyle = 'rgba(140,255,190,0.10)'; ctx.fill(); }
+  if (ally && !ally.dead) drawActor(ally);
+  drawActor(player);
+  for (const g of grenades) {
+    ctx.fillStyle = '#2e3d33'; ctx.beginPath(); ctx.arc(g.x, g.y, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ff5468'; ctx.beginPath(); ctx.arc(g.x, g.y, 2, 0, Math.PI * 2); ctx.fill();
+  }
+  // Bullets & particles
+  ctx.fillStyle = '#ffe9a8';
+  for (const b of bullets) { ctx.beginPath(); ctx.arc(b.x, b.y, 2.4, 0, Math.PI * 2); ctx.fill(); }
+  for (const p of particles) { ctx.fillStyle = p.color; ctx.fillRect(p.x - 2, p.y - 2, 4, 4); }
+  // Zone
+  ctx.strokeStyle = 'rgba(255,70,80,0.85)'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(zone.x, zone.y, zone.r, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = 'rgba(255,40,60,0.05)';
+  ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.arc(zone.x, zone.y, zone.r, 0, Math.PI * 2, true); ctx.fill();
+  ctx.restore();
+  // Darkness: everything outside the flashlight cone and a small halo falls to black
+  mctx.clearRect(0, 0, W, H);
+  mctx.fillStyle = 'rgba(2,3,6,0.63)'; mctx.fillRect(0, 0, W, H);
+  mctx.globalCompositeOperation = 'destination-out';
+  const px = (player.x - camX) * ZOOM, py = (player.y - camY) * ZOOM;
+  let halo = mctx.createRadialGradient(px, py, 10, px, py, 150);
+  halo.addColorStop(0, 'rgba(0,0,0,0.95)'); halo.addColorStop(1, 'rgba(0,0,0,0)');
+  mctx.fillStyle = halo; mctx.beginPath(); mctx.arc(px, py, 150, 0, Math.PI * 2); mctx.fill();
+  mctx.beginPath(); mctx.moveTo(px, py);
+  for (let i = 0; i <= 90; i++) {
+    const ang = player.angle - player.cls.cone / 2 + player.cls.cone * i / 90;
+    const d = rayDist(player.x, player.y, ang, player.cls.range) * ZOOM;
+    mctx.lineTo(px + Math.cos(ang) * d, py + Math.sin(ang) * d);
+  }
+  mctx.closePath();
+  const cg = mctx.createRadialGradient(px, py, 10, px, py, player.cls.range * ZOOM);
+  cg.addColorStop(0, 'rgba(0,0,0,1)'); cg.addColorStop(0.75, 'rgba(0,0,0,0.92)'); cg.addColorStop(1, 'rgba(0,0,0,0.25)');
+  mctx.fillStyle = cg; mctx.fill();
+  // Lamp pools and the ally's halo stay readable through the darkness.
+  for (const [lx, ly] of [[255, 150], [640, 470], [395, 300], [700, 210], [820, 400]]) {
+    const sx = (lx - camX) * ZOOM, sy = (ly - camY) * ZOOM;
+    const lg2 = mctx.createRadialGradient(sx, sy, 4, sx, sy, 82);
+    lg2.addColorStop(0, 'rgba(0,0,0,0.24)'); lg2.addColorStop(1, 'rgba(0,0,0,0)');
+    mctx.fillStyle = lg2; mctx.beginPath(); mctx.arc(sx, sy, 82, 0, Math.PI * 2); mctx.fill();
+  }
+  if (ally && !ally.dead) {
+    const ax = (ally.x - camX) * ZOOM, ay = (ally.y - camY) * ZOOM;
+    const ag = mctx.createRadialGradient(ax, ay, 4, ax, ay, 95);
+    ag.addColorStop(0, 'rgba(0,0,0,0.8)'); ag.addColorStop(1, 'rgba(0,0,0,0)');
+    mctx.fillStyle = ag; mctx.beginPath(); mctx.arc(ax, ay, 95, 0, Math.PI * 2); mctx.fill();
+  }
+  mctx.globalCompositeOperation = 'source-over';
+  ctx.drawImage(mask, 0, 0);
+  // Sound cues AFTER darkness: footsteps/shots/reloads are heard through walls,
+  // so ripples and red footstep dots stay visible outside the cone.
+  ctx.save();
+  ctx.scale(ZOOM, ZOOM); ctx.translate(-camX, -camY);
+  for (const b of bots) { // enemy cones stay readable in the dark: that is the stealth read
+    if (b.dead || Math.hypot(b.x - player.x, b.y - player.y) > 420) continue;
+    conePath(b);
+    ctx.fillStyle = b.seen > 0 ? 'rgba(255,70,80,0.075)' : 'rgba(255,190,90,0.06)';
+    ctx.fill();
+    ctx.strokeStyle = b.seen > 0 ? 'rgba(255,90,100,0.35)' : 'rgba(255,200,110,0.25)';
+    ctx.lineWidth = 1.5; ctx.stroke();
+  }
+  for (const core of intel) if (!core.taken) { // objective glow readable in the dark
+    ctx.fillStyle = 'rgba(87,215,255,0.9)';
+    ctx.beginPath(); ctx.arc(core.x, core.y, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(87,215,255,0.55)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(core.x, core.y, 11 + Math.sin(time * 5) * 2, 0, Math.PI * 2); ctx.stroke();
+    if (core.y - camY < H / ZOOM - 26 && core.y - camY > 24) {
+      ctx.fillStyle = '#bfe9ff'; ctx.font = 'bold 9px monospace'; ctx.textAlign = 'center';
+      ctx.fillText('INTEL', core.x, core.y - 18);
+    }
+  }
+  for (const l of loot) if (!l.taken && (inCone(player, l) || Math.hypot(l.x - player.x, l.y - player.y) < 52)) {
+    ctx.font = 'bold 8px monospace';
+    const lw2 = ctx.measureText(l.kind).width + 8;
+    ctx.fillStyle = 'rgba(16,12,4,0.85)';
+    ctx.beginPath(); ctx.roundRect(l.x - lw2 / 2, l.y - 24, lw2, 12, 3); ctx.fill();
+    ctx.fillStyle = '#ffd76a'; ctx.textAlign = 'center'; ctx.fillText(l.kind, l.x, l.y - 15);
+    ctx.beginPath();
+    ctx.moveTo(l.x, l.y - 8); ctx.lineTo(l.x + 7, l.y); ctx.lineTo(l.x, l.y + 8); ctx.lineTo(l.x - 7, l.y);
+    ctx.closePath(); ctx.fill();
+  }
+  for (const s of smokes) { // smoke stays readable over darkness: it blocks sight
+    const sg = ctx.createRadialGradient(s.x, s.y, 6, s.x, s.y, s.r);
+    sg.addColorStop(0, `rgba(165,178,190,${Math.min(0.42, s.life / 5)})`);
+    sg.addColorStop(1, 'rgba(190,200,210,0)');
+    ctx.fillStyle = sg; ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
+  }
+  for (const m of soundMarks) { // fading footstep / shot marks, heard through walls
+    ctx.fillStyle = `rgba(${m.color},${Math.min(0.9, m.life / 2.4)})`;
+    ctx.beginPath(); ctx.arc(m.x, m.y, 3.2, 0, Math.PI * 2); ctx.fill();
+  }
+  for (const r of ripples) {
+    ctx.strokeStyle = `rgba(${r.color},${Math.min(1, r.a + 0.25)})`; ctx.lineWidth = 2.5; ctx.lineCap = 'round';
+    for (let k = 0; k < 3; k++) {
+      const a0 = k * Math.PI * 2 / 3 + r.max * 0.01;
+      ctx.beginPath(); ctx.arc(r.x, r.y, r.r, a0, a0 + 1.15); ctx.stroke();
+      ctx.beginPath(); ctx.arc(r.x, r.y, Math.max(3, r.r * 0.55), a0 + 0.5, a0 + 1.5); ctx.stroke();
+    }
+  }
+  ctx.restore();
+  ctx.save();
+  // HUD
+  ctx.fillStyle = 'rgba(5,10,15,0.68)'; ctx.fillRect(12, 12, 252, 92);
+  ctx.strokeStyle = 'rgba(120,160,190,0.35)'; ctx.strokeRect(12, 12, 252, 92);
+  ctx.textAlign = 'left'; ctx.fillStyle = '#ffd76a'; ctx.font = 'bold 19px monospace';
+  ctx.fillText('BLACKGLASS', 24, 38);
+  ctx.fillStyle = '#d7e3ee'; ctx.font = '13px monospace';
+  ctx.fillText(`${player.cls.name}  HP ${Math.ceil(Math.max(0, player.hp))}/${player.maxhp}`, 24, 60);
+  ctx.fillStyle = '#1c262f'; ctx.fillRect(24, 68, 220, 9);
+  ctx.fillStyle = '#57d7ff'; ctx.fillRect(24, 68, 220 * Math.max(0, Math.min(1, player.hp / player.maxhp)), 9);
+  if (player.shieldHp > 0) { ctx.fillStyle = '#b78cff'; ctx.fillRect(24, 64, 220 * Math.min(1, player.shieldHp / 60), 3); }
+  ctx.fillStyle = '#8fa6b8'; ctx.font = '12px monospace';
+  ctx.fillText(`guards ${kills}/${bots.length} · intel ${intelGot}/${intel.length} · ${Math.round(time)}s`, 24, 92);
+  // Player HP bar + number above darkness, under the character.
+  const hbx = (player.x - camX) * ZOOM, hby = (player.y - camY) * ZOOM + 34;
+  ctx.fillStyle = 'rgba(10,14,18,0.9)'; ctx.fillRect(hbx - 26, hby, 52, 7);
+  ctx.fillStyle = '#37e08b'; ctx.fillRect(hbx - 26, hby, 52 * Math.max(0, Math.min(1, player.hp / player.maxhp)), 7);
+  ctx.fillStyle = '#eafff2'; ctx.font = 'bold 12px monospace'; ctx.textAlign = 'center';
+  ctx.fillText(String(Math.ceil(Math.max(0, player.hp))), hbx, hby + 20);
+  // Objective arrow to exit
+  const goal = mode === 'elimination'
+    ? (bots.filter(b => !b.dead).sort((a, b) =>
+        Math.hypot(a.x - player.x, a.y - player.y) - Math.hypot(b.x - player.x, b.y - player.y))[0] || exit)
+    : (intel.find(i => !i.taken) || exit);
+  const ea = Math.atan2(goal.y - player.y, goal.x - player.x);
+  ctx.save(); ctx.translate((player.x - camX) * ZOOM + Math.cos(ea) * 64, (player.y - camY) * ZOOM + Math.sin(ea) * 64); ctx.rotate(ea);
+  ctx.fillStyle = '#2eff9a'; ctx.beginPath();
+  ctx.moveTo(9, 0); ctx.lineTo(-6, -6); ctx.lineTo(-6, 6); ctx.closePath(); ctx.fill(); ctx.restore();
+  // Keyboard keycaps (browser game: no joystick, no touch buttons).
+  const keycap = (x, label, sub, ready) => {
+    ctx.fillStyle = ready ? 'rgba(18,30,40,0.88)' : 'rgba(10,16,22,0.75)';
+    ctx.strokeStyle = ready ? 'rgba(160,210,240,0.8)' : 'rgba(110,130,145,0.45)'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.roundRect(x, H - 62, 52, 48, 7); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = ready ? '#eaf6ff' : '#7d929f'; ctx.font = 'bold 17px monospace'; ctx.textAlign = 'center';
+    ctx.fillText(label, x + 26, H - 36);
+    ctx.font = '10px monospace'; ctx.fillStyle = '#9fc6de';
+    ctx.fillText(sub, x + 26, H - 20);
+  };
+  keycap(16, 'Q', player.scanCd > 0 ? Math.ceil(player.scanCd) + 's' : 'SCAN', player.scanCd <= 0);
+  keycap(76, 'E', 'HEAL +' + player.healCharges, player.healCharges > 0);
+  keycap(136, 'F', 'REVIVE', !!(ally && ally.downed));
+  keycap(196, 'C', 'SNEAK', true);
+  keycap(256, 'V', 'KNIFE', player.knifeCd <= 0);
+  {
+    const ready = player.abilityCd <= 0;
+    ctx.fillStyle = ready ? 'rgba(30,26,12,0.9)' : 'rgba(10,16,22,0.75)';
+    ctx.strokeStyle = ready ? 'rgba(255,215,106,0.9)' : 'rgba(110,130,145,0.45)'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.roundRect(316, H - 62, 104, 48, 7); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = ready ? '#ffd76a' : '#7d929f'; ctx.font = 'bold 15px monospace'; ctx.textAlign = 'center';
+    ctx.fillText('SPACE', 368, H - 36);
+    ctx.font = '10px monospace'; ctx.fillStyle = '#d8c49a';
+    ctx.fillText(ready ? ABILITY[player.cls.name] : ABILITY[player.cls.name] + ' ' + Math.ceil(player.abilityCd) + 's', 368, H - 20);
+  }
+  // Stamina under the keycaps' row, left side.
+  ctx.fillStyle = 'rgba(10,16,22,0.8)'; ctx.fillRect(16, H - 74, 232, 7);
+  ctx.fillStyle = player.stamina > 25 ? '#57d7ff' : '#ff8a5c';
+  ctx.fillRect(16, H - 74, 232 * player.stamina / 100, 7);
+  ctx.fillStyle = player.ammo <= 6 ? '#ff8a94' : '#e8f2fa';
+  ctx.font = 'bold 30px monospace'; ctx.textAlign = 'right';
+  ctx.fillText(player.reloading > 0 ? '···' : `${player.ammo}/${player.mag}`, W - 24, H - 28);
+  ctx.font = '11px monospace'; ctx.fillStyle = '#8fa6b8';
+  ctx.fillText(player.reloading > 0 ? 'RELOADING' : 'AUTO-FIRE IN CONE', W - 24, H - 12);
+  if (player.reloading > 0) {
+    ctx.fillStyle = '#1c262f'; ctx.fillRect(W - 124, H - 22, 100, 6);
+    ctx.fillStyle = '#ffd76a'; ctx.fillRect(W - 124, H - 22, 100 * (1 - player.reloading / 1.6), 6);
+  }
+  // Objective, top centre, in its own pill so event messages never overlap it.
+  {
+    const label = mode === 'elimination'
+      ? `ELIMINATION — guards ${kills}/${bots.length}, then extract`
+      : `EXTRACTION — intel cores ${intelGot}/${intel.length}, then EXIT`;
+    ctx.font = 'bold 13px monospace';
+    const tw = ctx.measureText(label).width;
+    ctx.fillStyle = 'rgba(5,10,15,0.72)';
+    ctx.beginPath(); ctx.roundRect(W / 2 - tw / 2 - 14, 10, tw + 28, 26, 13); ctx.fill();
+    ctx.strokeStyle = 'rgba(120,160,190,0.4)'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.textAlign = 'center'; ctx.fillStyle = 'rgba(220,238,252,0.95)';
+    ctx.fillText(label, W / 2, 28);
+  }
+  if (player.downed) {
+    ctx.fillStyle = '#ff8a94'; ctx.font = 'bold 20px monospace';
+    ctx.fillText(`DOWN — bleed out in ${Math.ceil(player.bleed)}s`, W / 2, H / 2 - 40);
+  }
+  if (ally && ally.downed && ally.revive > 0) {
+    ctx.fillStyle = '#1c262f'; ctx.fillRect(W / 2 - 90, H - 96, 180, 9);
+    ctx.fillStyle = '#37e08b'; ctx.fillRect(W / 2 - 90, H - 96, 180 * ally.revive / 2.5, 9);
+  }
+  // Weapon panel top-right, aligned with the minimap below it: silhouette
+  // and gun name inside one panel, nothing floating or clipped.
+  {
+    const px0 = W - 174, py0 = 12, pw = 150, ph = 56;
+    ctx.fillStyle = 'rgba(5,10,15,0.68)'; ctx.fillRect(px0, py0, pw, ph);
+    ctx.strokeStyle = 'rgba(120,160,190,0.35)'; ctx.lineWidth = 1; ctx.strokeRect(px0, py0, pw, ph);
+    ctx.save(); ctx.translate(px0 + pw / 2, py0 + 20); ctx.fillStyle = 'rgba(210,232,248,0.92)';
+    const wl = { SNIPER: 104, TANK: 84, AMBUSHER: 74, TROOPER: 90, SCOUT: 80 }[player.cls.name];
+    ctx.fillRect(-wl / 2, -3.5, wl, 7); ctx.fillRect(wl / 2 - 5, -2, 12, 4);
+    ctx.fillRect(-wl / 2 + 15, 3.5, 9, 11); ctx.fillRect(-5, 3.5, 7, 14);
+    ctx.fillRect(-wl / 2 - 10, -6, 12, 12); ctx.fillRect(7, -9.5, 19, 6);
+    ctx.restore();
+    ctx.font = 'bold 12px monospace'; ctx.fillStyle = '#9fc6de'; ctx.textAlign = 'center';
+    ctx.fillText(`${player.cls.gun} · ${player.cls.name}`, px0 + pw / 2, py0 + 50);
+  }
+  // Minimap: explored rooms only; sound marks are the enemy read, not wallhack dots.
+  {
+    const mx = W - 174, my = 76, mw = 150, mh = 100, sx = mw / W, sy = mh / H;
+    ctx.fillStyle = 'rgba(5,10,15,0.78)'; ctx.fillRect(mx, my, mw, mh);
+    ctx.save(); ctx.beginPath(); ctx.rect(mx, my, mw, mh); ctx.clip();
+    for (const key of explored) {
+      const [c, r] = key.split(',').map(Number);
+      ctx.fillStyle = MAP[r][c] === '#' ? '#33414f' : MAP[r][c] === 'C' ? '#6b4d26' : '#1d2c38';
+      ctx.fillRect(mx + c * TILE * sx, my + r * TILE * sy, TILE * sx, TILE * sy);
+    }
+    ctx.strokeStyle = 'rgba(255,70,80,0.8)'; ctx.beginPath();
+    ctx.arc(mx + zone.x * sx, my + zone.y * sy, zone.r * sx, 0, Math.PI * 2); ctx.stroke();
+    for (const core of intel) if (!core.taken) {
+      ctx.fillStyle = '#57d7ff'; ctx.fillRect(mx + core.x * sx - 2, my + core.y * sy - 2, 4, 4);
+    }
+    ctx.fillStyle = '#2eff9a'; ctx.fillRect(mx + exit.x * sx - 2.5, my + exit.y * sy - 2.5, 5, 5);
+    for (const m of soundMarks) {
+      ctx.fillStyle = `rgba(${m.color},${Math.min(1, m.life / 2)})`;
+      ctx.beginPath(); ctx.arc(mx + m.x * sx, my + m.y * sy, 2.6, 0, Math.PI * 2); ctx.fill();
+    }
+    if (ally && !ally.dead) { ctx.fillStyle = '#9dffc9';
+      ctx.beginPath(); ctx.arc(mx + ally.x * sx, my + ally.y * sy, 3, 0, Math.PI * 2); ctx.fill(); }
+    ctx.save(); ctx.translate(mx + player.x * sx, my + player.y * sy); ctx.rotate(player.angle);
+    ctx.fillStyle = '#eafff2'; ctx.beginPath();
+    ctx.moveTo(6, 0); ctx.lineTo(-4, -4); ctx.lineTo(-4, 4); ctx.closePath(); ctx.fill(); ctx.restore();
+    ctx.restore();
+    ctx.strokeStyle = 'rgba(120,160,190,0.5)'; ctx.lineWidth = 1.5; ctx.strokeRect(mx, my, mw, mh);
+  }
+  if (lastHit) { // red arc on the side the shot came from
+    const hx = (player.x - camX) * ZOOM, hy = (player.y - camY) * ZOOM;
+    ctx.strokeStyle = `rgba(255,70,88,${Math.min(0.95, lastHit.t)})`; ctx.lineWidth = 5; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.arc(hx, hy, 52, lastHit.ang - 0.55, lastHit.ang + 0.55); ctx.stroke();
+  }
+  if (message && state === 'play') {
+    // Event banner below the objective pill, on its own backdrop.
+    ctx.font = 'bold 21px monospace';
+    const tw = ctx.measureText(message).width;
+    ctx.fillStyle = 'rgba(5,10,15,0.66)';
+    ctx.beginPath(); ctx.roundRect(W / 2 - tw / 2 - 16, 44, tw + 32, 32, 8); ctx.fill();
+    ctx.textAlign = 'center'; ctx.fillStyle = '#ffd76a';
+    ctx.fillText(message, W / 2, 67);
+  }
+  ctx.restore();
+  if (state === 'menu') {
+    ctx.fillStyle = '#03060a'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffd76a'; ctx.font = 'bold 54px monospace';
+    ctx.fillText('BLACKGLASS', W / 2, 104);
+    ctx.fillStyle = '#9fc6de'; ctx.font = 'bold 15px monospace';
+    ctx.fillText('LAST EXTRACTION', W / 2, 130);
+    ctx.fillStyle = '#d7e3ee'; ctx.font = '15px monospace';
+    ctx.fillText('Top-down stealth. Your flashlight cone is your eyes —', W / 2, 162);
+    ctx.fillText('outside it, footsteps and gunfire are all you get.', W / 2, 184);
+    ctx.font = 'bold 17px monospace'; ctx.fillStyle = '#9dffc9';
+    ctx.fillText(mode === 'elimination' ? 'MODE: ELIMINATION  (X to switch)' : 'MODE: EXTRACTION — 2 intel cores, then EXIT  (X to switch)', W / 2, 222);
+    // Hero cards: one per class, selected card lit in its class colour.
+    CLASSES.forEach((c, i) => {
+      const cw = 168, chh = 196, gap = 12;
+      const x0 = W / 2 - (cw * 5 + gap * 4) / 2 + i * (cw + gap), y0 = 246;
+      const sel = player.classIdx === i;
+      ctx.fillStyle = sel ? 'rgba(24,36,48,0.97)' : 'rgba(10,16,22,0.92)';
+      ctx.beginPath(); ctx.roundRect(x0, y0, cw, chh, 10); ctx.fill();
+      ctx.strokeStyle = sel ? c.color : 'rgba(110,130,145,0.4)'; ctx.lineWidth = sel ? 2.5 : 1.2; ctx.stroke();
+      ctx.fillStyle = c.color; ctx.fillRect(x0, y0, cw, 6);
+      ctx.font = 'bold 12px monospace'; ctx.fillStyle = '#8fa6b8';
+      ctx.fillText(String(i + 1), x0 + cw / 2, y0 + 26);
+      ctx.font = 'bold 19px monospace'; ctx.fillStyle = sel ? '#ffffff' : '#c7d6e2';
+      ctx.fillText(c.name, x0 + cw / 2, y0 + 52);
+      ctx.font = 'bold 13px monospace'; ctx.fillStyle = c.color;
+      ctx.fillText(c.gun, x0 + cw / 2, y0 + 74);
+      // stat bars: HP / speed / cone range, normalised across classes
+      const stats = [['HP', c.hp / 170], ['SPEED', c.speed / 3.4], ['SIGHT', c.range / 440], ['NOISE', 1 - c.noise / 1.4]];
+      stats.forEach(([label, v], si) => {
+        const by = y0 + 94 + si * 20;
+        ctx.font = '10px monospace'; ctx.fillStyle = '#8fa6b8'; ctx.textAlign = 'left';
+        ctx.fillText(label, x0 + 14, by + 8);
+        ctx.fillStyle = '#1c262f'; ctx.fillRect(x0 + 58, by, cw - 72, 8);
+        ctx.fillStyle = c.color; ctx.fillRect(x0 + 58, by, (cw - 72) * Math.max(0.06, Math.min(1, v)), 8);
+        ctx.textAlign = 'center';
+      });
+      ctx.font = 'bold 12px monospace'; ctx.fillStyle = '#ffd76a';
+      ctx.fillText('SPACE · ' + ABILITY[c.name], x0 + cw / 2, y0 + chh - 14);
+    });
+    ctx.fillStyle = '#eaf6ff'; ctx.font = 'bold 19px monospace';
+    ctx.fillText('ENTER / CLICK — deploy with your teammate', W / 2, 492);
+    ctx.font = '13px monospace'; ctx.fillStyle = '#8fa6b8';
+    ctx.fillText('WASD move · mouse aim · auto-fire in cone · Shift sprint · C sneak', W / 2, 520);
+    ctx.fillText('Space ability · V knife · Q scan · E heal · F revive · T reload', W / 2, 542);
+    ctx.fillText('Knife from behind is a silent takedown. Sprinting is loud. Reloading is loud.', W / 2, 568);
+  }
+  if (state === 'win' || state === 'dead') {
+    // End-of-run report: what the run actually was, not just a banner.
+    const won = state === 'win';
+    ctx.fillStyle = won ? 'rgba(4,18,12,0.96)' : 'rgba(20,5,8,0.96)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = won ? '#2eff9a' : '#ff5468'; ctx.font = 'bold 52px monospace';
+    ctx.fillText(won ? 'EXTRACTED' : 'SIGNAL LOST', W / 2, 190);
+    const rating = !won ? '—'
+      : kills === 0 ? 'GHOST — nobody died'
+      : kills <= 2 ? 'SHADOW — barely a trace'
+      : kills < bots.length ? 'OPERATOR — clean enough'
+      : 'REAPER — every guard down';
+    ctx.fillStyle = '#ffd76a'; ctx.font = 'bold 20px monospace';
+    ctx.fillText(rating, W / 2, 232);
+    const rows = [
+      ['HERO', `${player.cls.name} · ${player.cls.gun}`],
+      ['TIME', `${Math.round(time)}s`],
+      ['GUARDS DOWN', `${kills}/${bots.length}`],
+      ['INTEL CORES', `${intelGot}/${intel.length}`],
+      ['HEALTH LEFT', `${Math.max(0, Math.ceil(player.hp))}/${player.maxhp}`],
+      ['TEAMMATE', ally && !ally.dead ? 'alive' : 'lost'],
+    ];
+    rows.forEach(([k, v], i) => {
+      const y0 = 286 + i * 34;
+      ctx.font = '13px monospace'; ctx.fillStyle = '#8fa6b8'; ctx.textAlign = 'right';
+      ctx.fillText(k, W / 2 - 16, y0);
+      ctx.font = 'bold 16px monospace'; ctx.fillStyle = '#eaf6ff'; ctx.textAlign = 'left';
+      ctx.fillText(v, W / 2 + 16, y0);
+    });
+    ctx.textAlign = 'center'; ctx.fillStyle = '#eaf6ff'; ctx.font = 'bold 18px monospace';
+    ctx.fillText('R — redeploy', W / 2, 286 + rows.length * 34 + 26);
+  }
+  document.getElementById('status').textContent = '';
+}
+
+addEventListener('keydown', e => {
+  initAudio();
+  keys[e.key.toLowerCase()] = true;
+  if (e.key === 'Shift') keys.shift = true;
+  const k = e.key.toLowerCase();
+  if (k === 'm') muted = !muted;
+  if (state === 'menu') {
+    if (k >= '1' && k <= '5') reset(Number(k) - 1);
+    if (k === 'x') mode = mode === 'extract' ? 'elimination' : 'extract';
+    if (e.key === 'Enter') state = 'play';
+    return;
+  }
+  if (k >= '1' && k <= '5') { // switch hero in place, keep the run
+    const idx = Number(k) - 1, ratio = player.hp / player.maxhp;
+    player.cls = CLASSES[idx]; player.classIdx = idx;
+    player.maxhp = CLASSES[idx].hp; player.hp = Math.max(1, Math.round(player.maxhp * ratio));
+    player.mag = { SNIPER: 6, TANK: 60, AMBUSHER: 8, SCOUT: 30, TROOPER: 24 }[CLASSES[idx].name];
+    player.ammo = Math.min(player.ammo, player.mag);
+    setMessage(CLASSES[idx].name);
+  }
+  if (k === 'r') { const ci = player.classIdx; reset(ci); state = 'play'; }
+});
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; if (e.key === 'Shift') keys.shift = false; });
+cv.addEventListener('mousemove', e => {
+  const rect = cv.getBoundingClientRect();
+  mouse.sx = (e.clientX - rect.left) * W / rect.width;
+  mouse.sy = (e.clientY - rect.top) * H / rect.height;
+});
+cv.addEventListener('mousedown', () => { initAudio(); mouse.down = true; if (state === 'menu') state = 'play'; });
+addEventListener('mouseup', () => mouse.down = false);
+
+reset(0);
+// Demo staging for screenshots: ?demo=1 puts the player mid-map, cone on a guard.
+if (DEMO) {
+  player.x = 150; player.y = 245; player.angle = -0.98;
+  mouse.x = player.x + 120; mouse.y = player.y - 200;
+  bots[0].x = 238; bots[0].y = 128; bots[0].angle = 2.1; bots[0].alert = 1; bots[0].seen = 1;
+  bots[1].x = 300; bots[1].y = 470; bots[1].angle = -1.2;
+  emitRipple(300, 470, 150, '255,90,90');
+  emitRipple(700, 180, 190, '255,190,90');
+  for (let i = 0; i < 90; i++) update(1 / 60);
+  player.x = 150; player.y = 245; player.angle = -0.98;
+  bots[0].x = 238; bots[0].y = 128; bots[0].angle = 2.1; bots[0].seen = 1;
+  bots[1].x = 720; bots[1].y = 520;
+  for (let i = 2; i < bots.length; i++) { bots[i].x = 120 + i * 110; bots[i].y = 590; }
+  player.hp = player.maxhp; player.ammo = 17; bullets = []; particles = []; kills = 0;
+  bots[0].dead = false; bots[0].hp = bots[0].maxhp;
+  ally.x = 98; ally.y = 306; ally.angle = -0.98; ally.hp = ally.maxhp; ally.downed = false;
+  ripples = [{ x: 330, y: 430, r: 26, max: 54, color: '255,190,90', a: 0.8, life: 1.6, age: 0.5 }];
+  soundMarks = [{ x: 330, y: 430, color: '255,190,90', life: 2.2 },
+                { x: 300, y: 455, color: '255,190,90', life: 1.6 },
+                { x: player.x, y: player.y, color: '255,90,90', life: 2.2 }];
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++)
+    if (Math.hypot(c * TILE + 16 - player.x, r * TILE + 16 - player.y) < 330) explored.add(c + ',' + r);
+  smokes = [{ x: 348, y: 368, r: 52, life: 4 }];
+  player.abilityCd = 0; lastHit = null;
+  message = ''; time = 47;
+  const exploreAround = (x, y, rad) => {
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++)
+      if (Math.hypot(c * TILE + 16 - x, r * TILE + 16 - y) < rad) explored.add(c + ',' + r);
+  };
+  if (new URLSearchParams(location.search).has('knife')) {
+    // Knife staging in the east intel room, a different room from the cone shot:
+    // guard point-blank in front of the player, swing mid-arc, one core already in.
+    player.x = 736; player.y = 166; player.angle = 0.22; player.ammo = 22;
+    ally.x = 672; ally.y = 226; ally.angle = 0.22;
+    bots[0].x = player.x + Math.cos(player.angle) * 38;
+    bots[0].y = player.y + Math.sin(player.angle) * 38;
+    bots[0].angle = player.angle + 2.6; bots[0].alert = 0; bots[0].seen = 0;
+    bots[1].x = 852; bots[1].y = 148; bots[1].angle = 2.2; bots[1].alert = 0; bots[1].seen = 0;
+    for (let i = 2; i < bots.length; i++) { bots[i].x = 70 + i * 36; bots[i].y = 76; bots[i].alert = 0; bots[i].seen = 0; }
+    damage(bots[0], 999, player);
+    player.knifeSwing = 0.13; message = 'SILENT TAKEDOWN'; messageTimer = 99;
+    intelGot = 1; intel[0].taken = true; time = 83; smokes = [];
+    ripples = [{ x: 852, y: 148, r: 30, max: 58, color: '255,190,90', a: 0.8, life: 1.6, age: 0.5 }];
+    soundMarks = [{ x: 852, y: 148, color: '255,190,90', life: 2.2 }];
+    exploreAround(player.x, player.y, 340);
+  }
+  if (new URLSearchParams(location.search).has('exit')) {
+    // Endgame staging: both cores in, player and teammate closing on the EXIT pad.
+    player.x = 728; player.y = 548; player.angle = 0.18; player.hp = 54; player.ammo = 11;
+    ally.x = 682; ally.y = 580; ally.angle = 0.18;
+    bots[0].x = 806; bots[0].y = 498; bots[0].angle = 2.6; bots[0].alert = 0; bots[0].seen = 0;
+    for (let i = 1; i < bots.length; i++) { bots[i].x = 70 + i * 36; bots[i].y = 76; bots[i].alert = 0; bots[i].seen = 0; }
+    intelGot = intel.length; intel.forEach(c => c.taken = true);
+    kills = 3; time = 131; smokes = [];
+    message = 'INTEL CORES 2/2 — EXIT OPEN'; messageTimer = 99;
+    ripples = [{ x: 806, y: 498, r: 34, max: 62, color: '255,190,90', a: 0.8, life: 1.6, age: 0.5 }];
+    soundMarks = [{ x: 806, y: 498, color: '255,190,90', life: 2.2 }];
+    exploreAround(player.x, player.y, 360);
+  }
+  if (new URLSearchParams(location.search).has('menu')) state = 'menu';
+  if (new URLSearchParams(location.search).has('win')) {
+    state = 'win'; kills = 2; intelGot = intel.length; time = 147;
+    intel.forEach(c => c.taken = true); player.hp = 54;
+  }
+}
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.033, (now - last) / 1000); last = now;
+  if (!DEMO) update(dt); draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
