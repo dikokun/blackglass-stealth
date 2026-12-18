@@ -7,12 +7,18 @@
 // smoke, Trooper/carbine grenade) with distinct HP, speed, sight cone, range and noise;
 // mouse aim with auto-fire only inside the cone, Shift sprint (loud), C sneak (quiet),
 // V knife (silent takedown from behind), Q scan, E heal, F revive your AI teammate,
-// T reload (loud), Space class ability. Tactical guard bots patrol, investigate ripples,
-// take cover and return fire inside their own red weapon cones. Mission: extraction —
-// recover 2 intel cores, then reach the EXIT pad with your teammate; loot drops armor,
+// T reload (loud), Space class ability, G noise decoys that pull guards off your route.
+// Four guard kinds: patrol, sentinel sweeping its cone from a fixed post, hunter who
+// hears farther and closes faster, juggernaut with heavy HP; up to five security cameras
+// sweep the facility and raise the alarm when their cone catches you. Guards patrol,
+// investigate ripples, take cover and return fire inside their own red weapon cones. Three operations (Z in the menu): GLASSHOUSE (7 guards, 3 cameras, 2 intel),
+// SERVER VAULT (10 guards, 4 cameras, faster zone) and BLACKOUT (12 guards, 5 cameras,
+// 3 intel cores, near-total darkness). Mission: extraction — recover the intel cores,
+// then reach the EXIT pad with your teammate; loot drops armor,
 // medkits, ammo, shields and enhancers, and the HUD carries HP, guards, intel, timer,
 // minimap, ammo and ability cooldowns. The four screenshots show one run progressing:
-// cone on a guard at intel 0/2, silent takedown at 1/2, the hero menu, EXIT OPEN at 2/2.
+// BLACKOUT cone on a hunter at intel 0/3 with two cameras sweeping, silent takedown
+// at 1/2, the operation and hero menu, EXIT OPEN at 2/2.
 // This program copies game/ and screenshots/ beside this file to /output and writes
 // /output/dossier.json, the summary the judge reads, with the vendored make.fun library.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:

@@ -14,13 +14,19 @@
 <body>
 <div id="wrap">
   <canvas id="game" width="960" height="640"></canvas>
-  <div id="bar"><span><b>WASD</b> move · <b>Mouse</b> aim · auto-fire · <b>Shift</b> sprint · <b>C</b> sneak · <b>Space</b> ability · <b>V</b> knife · <b>E</b> heal · <b>Q</b> scan · <b>T</b> reload · <b>F</b> revive · <b>1-5</b> hero</span><span id="status"></span></div>
+  <div id="bar" hidden><span id="status"></span></div>
 </div>
 <script>
 'use strict';
 // BLACKGLASS — Last Extraction. Top-down stealth shooter: flashlight vision cone with
 // raycast shadows, fog of war, sound ripples through walls, auto-fire inside the cone,
-// hero classes, tactical bots, shrinking zone, extraction exit.
+// five hero classes with Space abilities, an AI teammate who revives you, a silent
+// knife takedown, Q scan, E heal, G noise decoys that pull guards off your route,
+// four guard kinds (patrol, sentinel rotating in place, hunter who hears farther and
+// moves faster, juggernaut with heavy HP), sweeping security cameras whose cones
+// raise the alarm, five gear kinds, shrinking zone, extraction exit. Three
+// operations (Z in the menu): GLASSHOUSE, SERVER VAULT and BLACKOUT escalate guard
+// count, camera count, intel cores, darkness and zone pressure on the same facility.
 const cv = document.getElementById('game');
 const ctx = cv.getContext('2d');
 const W = 960, H = 640, TILE = 32, COLS = 30, ROWS = 20;
@@ -57,11 +63,39 @@ const CLASSES = [
   { name: 'TROOPER', hp: 110, speed: 2.9, cone: 0.52, range: 310, dmg: 11, rate: 5.5,noise: 0.9, color: '#2eff9a', gun: 'CARBINE' },
 ];
 const GEAR = ['ARMOR','MEDKIT','AMMO','SHIELD','ENHANCER'];
+// Four guard kinds, not one bot recolored: patrol walks waypoints, sentinel holds a
+// post and sweeps its cone, hunter hears farther and closes faster, juggernaut soaks.
+const GUARD_KINDS = [
+  { name: 'HUNTER',     color: '#ff8a3c', hear: 1.7, speed: 1.25, hp: 1.0 },
+  { name: 'SENTINEL',   color: '#57d7ff', hear: 1.0, speed: 0.0,  hp: 1.15 },
+  { name: 'JUGGERNAUT', color: '#ff4658', hear: 0.9, speed: 0.72, hp: 2.1 },
+  { name: 'PATROL',     color: '#ffd76a', hear: 1.0, speed: 1.0,  hp: 1.0 },
+  { name: 'HUNTER',     color: '#ff8a3c', hear: 1.7, speed: 1.25, hp: 1.0 },
+  { name: 'PATROL',     color: '#ffd76a', hear: 1.0, speed: 1.0,  hp: 1.0 },
+  { name: 'SENTINEL',   color: '#57d7ff', hear: 1.0, speed: 0.0,  hp: 1.15 },
+];
+// Three security cameras sweep fixed arcs; standing in a camera cone fills its
+// alarm and sends every guard to your position. Sneak, smoke, or time the sweep.
+const CAMERA_POSTS = [
+  { x: 285, y: 205, base: 2.9, sweep: 0.7 },
+  { x: 700, y: 300, base: -0.4, sweep: 0.75 },
+  { x: 880, y: 480, base: 2.7,  sweep: 0.8 },
+];
+let cameras = [], decoys = [];
 const ABILITY = { SCOUT: 'DASH', SNIPER: 'FOCUS', TANK: 'AEGIS', AMBUSHER: 'SMOKE', TROOPER: 'GRENADE' };
 
 let walls = [], crates = [], loot = [], exit = null;
 let player, ally = null, bots = [], bullets = [], ripples = [], particles = [], explored = new Set();
 let mode = 'extract', messageTimer = 0;
+// Three operations, not one map with a new label: each adds guards, cameras and
+// pressure, and BLACKOUT adds a third intel core in near-total darkness.
+const OPERATIONS = [
+  { name: 'GLASSHOUSE', guards: 0, cameras: 0, intel: 2, dark: 0.63, zoneSecs: 25, hpMul: 1.0, speedMul: 1.0, decoys: 2, desc: '7 guards · 3 cameras · 2 intel' },
+  { name: 'SERVER VAULT', guards: 3, cameras: 1, intel: 2, dark: 0.70, zoneSecs: 20, hpMul: 1.15, speedMul: 1.08, decoys: 2, desc: '10 guards · 4 cameras · 2 intel' },
+  { name: 'BLACKOUT', guards: 5, cameras: 2, intel: 3, dark: 0.72, zoneSecs: 16, hpMul: 1.3, speedMul: 1.16, decoys: 3, desc: '12 guards · 5 cameras · 3 intel' },
+];
+let operationIdx = 0;
+const operation = () => OPERATIONS[operationIdx];
 const DEMO = new URLSearchParams(location.search).has('demo');
 // Furniture is solid cover, not decoration you walk through.
 const FURNITURE = [[100,92,120,52],[40,150,26,92],[168,188,52,30],[655,105,110,62],
@@ -128,7 +162,8 @@ function makeActor(x, y, cls, isPlayer) {
 }
 function reset(classIdx = 0) {
   walls = []; crates = []; loot = []; bots = []; bullets = []; ripples = []; particles = [];
-  explored = new Set(); soundMarks = []; smokes = []; grenades = []; lastHit = null; intelGot = 0; time = 0; state = DEMO ? 'play' : 'menu'; message = ''; messageTimer = 0; kills = 0;
+  explored = new Set(); soundMarks = []; smokes = []; grenades = []; decoys = [];
+  cameras = CAMERA_POSTS.map(c => ({ ...c, angle: c.base, alarm: 0, cool: 0 })); lastHit = null; intelGot = 0; time = 0; state = DEMO ? 'play' : 'menu'; message = ''; messageTimer = 0; kills = 0;
   zone = { x: W/2, y: H/2, r: 640, target: 640, timer: 0 };
   const botClasses = [CLASSES[0], CLASSES[2], CLASSES[0], CLASSES[1], CLASSES[2], CLASSES[0], CLASSES[1], CLASSES[2]];
   let bi = 0;
@@ -144,9 +179,26 @@ function reset(classIdx = 0) {
   // Extra gear scattered through rooms (armor/medkit/ammo/shield/enhancer), picked up by standing on it.
   const gearSpots = [[150,110],[480,150],[820,120],[200,330],[560,330],[860,330],[150,520],[480,470],[820,520],[330,220],[640,220]];
   for (const [gx, gy] of gearSpots) if (!solid(gx, gy)) loot.push({ x: gx, y: gy, taken: false, kind: GEAR[loot.length % GEAR.length] });
-  intel = [{ x: 480, y: 300, taken: false }, { x: 848, y: 368, taken: false }]
-    .filter(i => !solid(i.x, i.y));
-  for (const b of bots) { b.angle = Math.random() * Math.PI * 2; pickWaypoint(b); }
+  intel = [{ x: 480, y: 300, taken: false }, { x: 848, y: 368, taken: false },
+           { x: 190, y: 455, taken: false }]
+    .slice(0, operation().intel).filter(i => !solid(i.x, i.y));
+  // Operation escalation: extra guards and cameras are real actors, not menu text.
+  const extraSpots = [[480, 180], [700, 470], [190, 470], [850, 180], [610, 560]];
+  for (let i = 0; i < operation().guards; i++) {
+    const [gx, gy] = extraSpots[i % extraSpots.length];
+    if (!solid(gx, gy)) bots.push(makeActor(gx, gy, botClasses[(bi + i) % botClasses.length], false));
+  }
+  const extraCams = [{ x: 606, y: 150, base: 1.4, sweep: 0.8 }, { x: 190, y: 120, base: 0.6, sweep: 0.7 }];
+  for (let i = 0; i < operation().cameras; i++)
+    cameras.push({ ...extraCams[i], angle: extraCams[i].base, alarm: 0, cool: 0 });
+  bots.forEach((b, i) => {
+    b.kind = GUARD_KINDS[i % GUARD_KINDS.length];
+    b.speedMul = operation().speedMul;
+    b.maxhp = Math.round(b.maxhp * b.kind.hp * operation().hpMul); b.hp = b.maxhp;
+    b.home = { x: b.x, y: b.y };
+    b.angle = Math.random() * Math.PI * 2; pickWaypoint(b);
+  });
+  player.decoys = operation().decoys;
   ally = makeActor(player.x - 4, player.y + 46, CLASSES[4], false);
   ally.team = 'ally'; ally.angle = player.angle;
 }
@@ -185,10 +237,10 @@ function emitRipple(x, y, radius, color) {
   if (soundMarks.length > 40) soundMarks.shift();
 }
 function hear(x, y, radius, source) {
-  emitRipple(x, y, radius, source === player ? '255,90,90' : '255,190,90');
+  emitRipple(x, y, radius, source === player ? '140,220,255' : '255,190,90');
   for (const b of bots) {
     if (b.dead || b === source) continue;
-    if (Math.hypot(b.x - x, b.y - y) < radius) { b.heard = { x, y }; b.heardAge = 0; b.alert = Math.max(b.alert, 0.6); }
+    if (Math.hypot(b.x - x, b.y - y) < radius * (b.kind ? b.kind.hear : 1)) { b.heard = { x, y }; b.heardAge = 0; b.alert = Math.max(b.alert, 0.6); }
   }
 }
 function inCone(viewer, target) {
@@ -306,13 +358,38 @@ function update(dt) {
       trauma = Math.min(1, trauma + 0.12);
     } else setMessage('KNIFE MISS', 1.1);
   }
+  // Noise decoy (G): throw a beeper that pulls guards to the wrong room.
+  if (keys.g && player.decoys > 0 && !player.downed && player.healing <= 0) {
+    keys.g = false; player.decoys--;
+    decoys.push({ x: player.x + Math.cos(player.angle) * 90,
+                  y: player.y + Math.sin(player.angle) * 90, life: 6, tick: 0 });
+    setMessage('DECOY OUT'); blip(980, 0.1, 0.04, 'sine');
+  }
+  for (const d of decoys) {
+    d.life -= dt; d.tick -= dt;
+    if (d.tick <= 0 && d.life > 0) { d.tick = 0.85; emitRipple(d.x, d.y, 120, '255,215,106'); hear(d.x, d.y, 300, player); blip(1180, 0.07, 0.025, 'sine'); }
+  }
+  decoys = decoys.filter(d => d.life > 0);
+  // Security cameras: sweep, spot, alarm. Smoke and walls break their sight.
+  for (const cam of cameras) {
+    cam.angle = cam.base + Math.sin(time * 0.55 + cam.x * 0.01) * cam.sweep;
+    cam.cool = Math.max(0, cam.cool - dt);
+    const camView = { x: cam.x, y: cam.y, angle: cam.angle, cls: { cone: 0.62, range: 235 } };
+    const spotted = !player.downed && cam.cool <= 0 && inCone(camView, player);
+    cam.alarm = Math.max(0, Math.min(1, cam.alarm + (spotted ? dt * 1.5 : -dt * 0.8)));
+    if (cam.alarm >= 1) {
+      cam.alarm = 0; cam.cool = 7;
+      for (const b of bots) if (!b.dead) { b.heard = { x: player.x, y: player.y }; b.heardAge = 0; b.alert = 1; }
+      setMessage('CAMERA SPOTTED YOU — guards converging', 3.2); blip(1500, 0.22, 0.05, 'square');
+    }
+  }
   // Hero ability (Space): one distinct tool per hero, like Bullet Echo.
   player.abilityCd = Math.max(0, player.abilityCd - dt);
   player.abilityTimer = Math.max(0, player.abilityTimer - dt);
   if (player.abilityTimer <= 0) player.shieldHp = 0;
   if (lastHit) { lastHit.t -= dt; if (lastHit.t <= 0) lastHit = null; }
-  if ((keys[' '] || keys.g) && player.abilityCd <= 0 && !player.downed && player.healing <= 0) {
-    keys[' '] = false; keys.g = false;
+  if (keys[' '] && player.abilityCd <= 0 && !player.downed && player.healing <= 0) {
+    keys[' '] = false;
     const name = player.cls.name;
     player.abilityCd = { SCOUT: 5, SNIPER: 10, TANK: 12, AMBUSHER: 11, TROOPER: 9 }[name];
     if (name === 'SCOUT') { // dash toward aim, stopped by walls
@@ -397,7 +474,7 @@ function update(dt) {
   }
   // Zone
   zone.timer += dt;
-  if (zone.timer > 25 && zone.target > 170) { zone.timer = 0; zone.target -= 110; setMessage('ZONE CLOSING'); }
+  if (zone.timer > operation().zoneSecs && zone.target > 170) { zone.timer = 0; zone.target -= 110; setMessage('ZONE CLOSING'); }
   zone.r += (zone.target - zone.r) * dt * 0.08;
   if (Math.hypot(player.x - zone.x, player.y - zone.y) > zone.r && !player.downed) {
     player.hp -= dt * 6;
@@ -450,6 +527,7 @@ function update(dt) {
     else { b.seen = Math.max(0, b.seen - dt); b.react = Math.max(0, b.react - dt * 0.7); }
     if (Math.hypot(b.x - zone.x, b.y - zone.y) > zone.r) { b.hp -= dt * 6; if (b.hp <= 0) b.dead = true; }
     let dest = null, speedMul = 0.55;
+    const sentinelHold = b.kind && b.kind.name === 'SENTINEL' && b.seen === 0 && !b.heard;
     if (b.hp < b.maxhp * 0.3 && b.seen > 0 && target) { // retreat from the shooter
       dest = { x: Math.max(48, Math.min(W - 48, b.x + (b.x - target.x))),
                y: Math.max(48, Math.min(H - 48, b.y + (b.y - target.y))) };
@@ -462,7 +540,9 @@ function update(dt) {
       dest = b.wp;
     }
     b.moveState = 'idle';
-    if (dest) {
+    if (sentinelHold) { // sentinel: planted at its post, cone sweeping the room
+      b.angle = (b.homeAngle ?? (b.homeAngle = b.angle)) + Math.sin(time * 0.6 + b.x * 0.02) * 1.05;
+    } else if (dest) {
       const d = Math.hypot(dest.x - b.x, dest.y - b.y);
       if (d > 26 || b.seen === 0) {
         b.moveState = speedMul > 0.7 ? 'sprint' : 'walk';
@@ -477,7 +557,7 @@ function update(dt) {
         const ang = Math.atan2(node.y - b.y, node.x - b.x);
         const face = b.seen > 0 && target ? Math.atan2(target.y - b.y, target.x - b.x) : ang;
         b.angle += ((face - b.angle + Math.PI * 3) % (Math.PI * 2) - Math.PI) * Math.min(1, dt * 5);
-        moveActor(b, Math.cos(ang) * b.cls.speed * 60 * speedMul * dt, Math.sin(ang) * b.cls.speed * 60 * speedMul * dt);
+        moveActor(b, Math.cos(ang) * b.cls.speed * 60 * speedMul * (b.speedMul || 1) * (b.kind ? b.kind.speed : 1) * dt, Math.sin(ang) * b.cls.speed * 60 * speedMul * (b.speedMul || 1) * (b.kind ? b.kind.speed : 1) * dt);
         b.stepTimer -= dt;
         if (b.stepTimer <= 0) { b.stepTimer = 0.55; if (Math.hypot(b.x - player.x, b.y - player.y) < 340) emitRipple(b.x, b.y, 110 * b.cls.noise, '255,190,90'); }
       } else if (b.heard && b.seen === 0) b.heard = null;
@@ -516,10 +596,17 @@ function conePath(a) {
   for (let i = 0; i <= steps; i++) {
     const ang = a.angle - a.cls.cone / 2 + a.cls.cone * i / steps;
     const d = rayDist(a.x, a.y, ang, a.cls.range);
-    if (prevD !== null && Math.abs(d - prevD) > 42) ctx.lineTo(a.x, a.y);
+    // Ray jump = wall corner: close this sub-polygon at the origin and start
+    // a fresh one. One self-intersecting path filled across the wall (the red
+    // hunter cone and blue camera lines through the wall, 18 Dec screenshot).
+    if (prevD !== null && Math.abs(d - prevD) > 42) {
+      ctx.lineTo(a.x, a.y); ctx.closePath();
+      ctx.moveTo(a.x, a.y);
+    }
     ctx.lineTo(a.x + Math.cos(ang) * d, a.y + Math.sin(ang) * d);
     prevD = d;
   }
+  ctx.lineTo(a.x, a.y);
   ctx.closePath();
 }
 function drawActor(a) {
@@ -528,14 +615,18 @@ function drawActor(a) {
   ctx.fillStyle = 'rgba(0,0,0,0.5)';
   ctx.beginPath(); ctx.ellipse(3, 7, 15, 8, 0, 0, Math.PI * 2); ctx.fill();
   ctx.rotate(a.angle);
-  const scale = a.cls.name === 'TANK' ? 1.55 : 1.35;
+  const scale = (a.kind && a.kind.name === 'JUGGERNAUT') ? 1.8 : a.cls.name === 'TANK' ? 1.55 : 1.35;
   ctx.scale(scale, scale);
-  // Team read first: player cyan/green, enemies red — never same-colour blobs.
-  const c = a.dead ? '#3a4149' : (a.team !== 'enemy' ? '#37e08b' : '#ff4658');
-  const uniform = a.dead ? '#2a2f36' : (a.team !== 'enemy' ? '#2e3d33' : '#4d2a2e');
-  if (a.team === 'enemy' && !a.dead) { // red danger outline
-    ctx.strokeStyle = 'rgba(255,70,88,0.85)'; ctx.lineWidth = 2;
+  // Team read first: player cyan, ally mint on navy-teal, enemies red —
+  // player and ally never share a sprite read (gauntlet defect, 18 Dec).
+  const c = a.dead ? '#3a4149' : a.isPlayer ? '#57d7ff' : a.team === 'ally' ? '#37e08b' : '#ff4658';
+  const uniform = a.dead ? '#2a2f36' : a.isPlayer ? '#2f728f' : a.team === 'ally' ? '#2a7a52' : '#8a3540';
+  if (!a.dead) { // identity ring: solid cyan player, dashed mint ally, red enemy
+    ctx.strokeStyle = a.isPlayer ? 'rgba(87,215,255,0.95)' : a.team === 'ally' ? 'rgba(55,224,139,0.8)' : 'rgba(255,70,88,0.85)';
+    ctx.lineWidth = a.isPlayer ? 2.4 : 2;
+    ctx.setLineDash(a.team === 'ally' ? [4, 3] : []);
     ctx.beginPath(); ctx.arc(0, 0, 13.5, 0, Math.PI * 2); ctx.stroke();
+    ctx.setLineDash([]);
   }
   const rr = (x, y, w, h, r, col) => { ctx.fillStyle = col; ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill(); };
   // legs + boots, stepping when moving (moveState set by update)
@@ -550,7 +641,9 @@ function drawActor(a) {
   rr(-10.5, -3.8, 4, 7.6, 2, '#2a333f'); ctx.fillStyle = c; ctx.fillRect(-10.5, -1, 4, 2);
   // torso / vest
   rr(-8, -9, 16, 18, 7, uniform);
-  rr(-5, -6.5, 11, 13, 5, '#232c36');
+  ctx.strokeStyle = 'rgba(240,248,255,0.55)'; ctx.lineWidth = 1.1;
+  ctx.beginPath(); ctx.roundRect(-8, -9, 16, 18, 7); ctx.stroke();
+  rr(-5, -6.5, 11, 13, 5, '#2c3947');
   ctx.fillStyle = c; ctx.fillRect(-5, -1.6, 11, 3.2);
   // vest pouches + radio + class stripe
   for (const py of [-5.5, 3.5]) rr(0, py, 5, 4.6, 1.2, '#313d49');
@@ -583,7 +676,7 @@ function drawActor(a) {
   rr(6 + gunLen, -1.7, 5, 3.4, 1.4, '#1a2029');
   // head: face + helmet shell over the back half
   ctx.fillStyle = '#e8c39a';
-  ctx.beginPath(); ctx.arc(1.5, 0, 5.6, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(1.5, 0, 6.1, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = a.dead ? '#3a4149' : '#26313d';
   ctx.beginPath(); ctx.arc(0.5, 0, 6.2, Math.PI * 0.55, Math.PI * 1.45); ctx.fill();
   ctx.fillStyle = c;
@@ -596,7 +689,7 @@ function drawActor(a) {
   // ear muffs
   ctx.fillStyle = '#1c232c';
   ctx.beginPath(); ctx.arc(0, -6, 2.2, 0, Math.PI * 2); ctx.arc(0, 6, 2.2, 0, Math.PI * 2); ctx.fill();
-  if (!a.isPlayer && !a.dead) {
+  if (a.team === 'enemy' && !a.dead) {
     ctx.fillStyle = '#ff4658';
     ctx.beginPath(); ctx.arc(-3.5, 0, 2, 0, Math.PI * 2); ctx.fill();
   }
@@ -634,6 +727,13 @@ function drawActor(a) {
       ctx.fillStyle = '#9dffc9'; ctx.textAlign = 'center';
       ctx.fillText(label, a.x, a.y - 26);
     }
+    if (a.team === 'enemy' && a.kind) { // guard kind reads at a glance, in its colour
+      ctx.font = 'bold 8px monospace'; ctx.textAlign = 'center';
+      const kw = ctx.measureText(a.kind.name).width + 8;
+      ctx.fillStyle = 'rgba(8,10,14,0.82)';
+      ctx.beginPath(); ctx.roundRect(a.x - kw / 2, a.y - 34, kw, 11, 3); ctx.fill();
+      ctx.fillStyle = a.kind.color; ctx.fillText(a.kind.name, a.x, a.y - 25.5);
+    }
     if (a.team === 'enemy' && a.alert > 0.5) {
       ctx.fillStyle = '#ffd76a'; ctx.font = 'bold 15px monospace';
       ctx.fillText(a.seen > 0 ? '!' : '?', a.x + 18, a.y - 26);
@@ -655,16 +755,16 @@ function draw() {
     // Room materials: bathroom blue-grey tile (top right), kitchen checker
     // (bottom left), bedroom carpet (bottom right), warm wood elsewhere.
     if (c >= 21 && r <= 7) {
-      ctx.fillStyle = (c + r) % 2 ? '#4c5a63' : '#54646e'; ctx.fillRect(x, y, TILE, TILE);
+      ctx.fillStyle = (c + r) % 2 ? '#667985' : '#718794'; ctx.fillRect(x, y, TILE, TILE);
       ctx.strokeStyle = 'rgba(20,28,34,0.6)'; ctx.lineWidth = 1; ctx.strokeRect(x + .5, y + .5, TILE - 1, TILE - 1);
     } else if (c <= 9 && r >= 13) {
       ctx.fillStyle = (c + r) % 2 ? '#8b8d88' : '#3c4043'; ctx.fillRect(x, y, TILE, TILE);
     } else if (c >= 16 && r >= 13) {
-      ctx.fillStyle = (c * 7 + r * 3) % 3 ? '#4a3a52' : '#52405c'; ctx.fillRect(x, y, TILE, TILE);
+      ctx.fillStyle = (c * 7 + r * 3) % 3 ? '#5a4a44' : '#66554c'; ctx.fillRect(x, y, TILE, TILE);
       ctx.fillStyle = 'rgba(255,230,200,0.05)'; ctx.fillRect(x, y, TILE, 3);
     } else {
       const plank = (r * 2 + ((c + r) % 2)) % 4;
-      ctx.fillStyle = ['#7a5638', '#6f4e32', '#835f3d', '#654628'][plank];
+      ctx.fillStyle = ['#a67c4e', '#97703f', '#b38757', '#8a6636'][plank];
       ctx.fillRect(x, y, TILE, TILE);
       ctx.fillStyle = 'rgba(40,22,10,0.55)'; ctx.fillRect(x, y + TILE - 2, TILE, 2);
       ctx.fillStyle = 'rgba(40,22,10,0.28)'; ctx.fillRect(x + ((c * 13 + r * 7) % 24), y, 1.5, TILE);
@@ -677,8 +777,8 @@ function draw() {
     }
   }
   // Room tints + props (depot / lab / hangar zones)
-  const zones = [[1,1,9,7,'rgba(70,120,160,0.10)'],[11,1,10,7,'rgba(160,120,70,0.10)'],
-                 [1,9,12,8,'rgba(90,160,110,0.08)'],[16,9,13,8,'rgba(150,90,160,0.08)']];
+  const zones = [[1,1,9,7,'rgba(255,190,110,0.05)'],[11,1,10,7,'rgba(255,190,110,0.07)'],
+                 [1,9,12,8,'rgba(255,210,150,0.04)'],[16,9,13,8,'rgba(255,190,110,0.05)']];
   for (const [c,r,w,h,col] of zones) { ctx.fillStyle = col; ctx.fillRect(c*TILE, r*TILE, w*TILE, h*TILE); }
   // Interior furniture: sofa, dining table, round rug, bed, desk, tub, kitchen counter
   const rr = (x, y, w, h, rad, col) => { ctx.fillStyle = col; ctx.beginPath(); ctx.roundRect(x, y, w, h, rad); ctx.fill(); };
@@ -688,8 +788,8 @@ function draw() {
   ctx.strokeStyle = '#d8c49a'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(215, 455, 44, 0, Math.PI * 2); ctx.stroke();
   ctx.fillStyle = '#7a3b4f'; ctx.beginPath(); ctx.arc(215, 455, 26, 0, Math.PI * 2); ctx.fill();
   // living-room rug + coffee table + plant + bookshelf
-  rr(118, 158, 150, 96, 10, '#5d3a4a');
-  rr(126, 166, 134, 80, 8, '#6e4658');
+  rr(118, 158, 150, 96, 10, '#4f3d36');
+  rr(126, 166, 134, 80, 8, '#5f4a40');
   ctx.strokeStyle = '#d8c49a'; ctx.lineWidth = 2; ctx.strokeRect(134, 174, 118, 64);
   shadow(168, 188, 52, 30); rr(168, 188, 52, 30, 5, '#5d4028');
   rr(184, 196, 20, 14, 2, '#8a4a3a'); rr(188, 199, 12, 8, 1, '#d8c49a');
@@ -786,6 +886,36 @@ function draw() {
   ctx.fillStyle = seg; ctx.beginPath(); ctx.arc(812, 470, 86, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = '#f2d8a0'; ctx.beginPath(); ctx.arc(812, 470, 6, 0, Math.PI * 2); ctx.fill();
   ctx.strokeStyle = '#8a6a3a'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(812, 470, 9, 0, Math.PI * 2); ctx.stroke();
+  // Facility dressing: server racks with blinking lights (centre), lab benches
+  // with glassware (top centre), vault door ring (east), floor zone labels.
+  const rack = (x, y) => { shadow(x, y, 30, 64); rr(x, y, 30, 64, 4, '#18222c');
+    for (let i = 0; i < 6; i++) { rr(x + 4, y + 5 + i * 10, 22, 7, 2, '#232f3c');
+      ctx.fillStyle = (Math.floor(time * 2) + i) % 3 ? '#2eff9a' : '#57d7ff';
+      ctx.fillRect(x + 7, y + 7 + i * 10, 3, 3); ctx.fillRect(x + 13, y + 7 + i * 10, 3, 3); } };
+  rack(430, 300); rack(466, 300); rack(502, 300);
+  for (const [bx, by] of [[560, 120], [560, 176]]) {
+    shadow(bx, by, 92, 30); rr(bx, by, 92, 30, 4, '#3d4a52'); rr(bx + 4, by + 4, 84, 22, 3, '#54646e');
+    for (let i = 0; i < 5; i++) { ctx.fillStyle = ['#57d7ff','#2eff9a','#ffd76a','#b78cff','#ff8a94'][i];
+      ctx.beginPath(); ctx.arc(bx + 14 + i * 17, by + 15, 5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.65)'; ctx.fillRect(bx + 12 + i * 17, by + 8, 3, 4); }
+  }
+  ctx.strokeStyle = 'rgba(255,215,106,0.55)'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.arc(848, 368, 34, 0, Math.PI * 2); ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,215,106,0.3)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(848, 368, 26, 0, Math.PI * 2); ctx.stroke();
+  for (let i = 0; i < 6; i++) { ctx.fillStyle = i % 2 ? '#c9a44a' : '#22262a';
+    ctx.save(); ctx.translate(exit.x - 42 + i * 14, exit.y + 30); ctx.rotate(0.6);
+    ctx.fillRect(-4, -9, 8, 18); ctx.restore(); }
+  // Hazard chevrons on the vault approach and server aisle: floor markings that
+  // read in the cone instead of room-name text clipped by furniture.
+  for (const [hx, hy] of [[792, 368], [480, 382], [606, 232]]) {
+    ctx.strokeStyle = 'rgba(255,215,106,0.4)'; ctx.lineWidth = 3; ctx.lineCap = 'round';
+    for (let i = -1; i <= 1; i++) {
+      ctx.beginPath();
+      ctx.moveTo(hx - 14 + i * 16, hy - 9); ctx.lineTo(hx - 4 + i * 16, hy); ctx.lineTo(hx - 14 + i * 16, hy + 9);
+      ctx.stroke();
+    }
+  }
   // moonlight window pools on the floor (right rooms)
   for (const [wx, wy] of [[700, 210], [820, 400], [470, 420]]) {
     const wg = ctx.createRadialGradient(wx, wy, 4, wx, wy, 78);
@@ -801,7 +931,7 @@ function draw() {
     const pulse = 1 + Math.sin(time * 5) * 0.18;
     ctx.fillStyle = '#57d7ff'; ctx.beginPath(); ctx.arc(core.x, core.y, 9 * pulse, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = '#eaf6ff'; ctx.beginPath(); ctx.arc(core.x, core.y, 4, 0, Math.PI * 2); ctx.fill();
-    ctx.font = 'bold 9px monospace'; ctx.textAlign = 'center'; ctx.fillText('INTEL', core.x, core.y - 16);
+    // No INTEL text here: the overlay pass below draws the single clamped label.
   }
   // Exit + loot
   const exitOpen = intelGot >= intel.length;
@@ -813,7 +943,8 @@ function draw() {
   ctx.fillStyle = '#baffd9'; ctx.font = 'bold 12px monospace'; ctx.textAlign = 'center';
   ctx.fillText('EXIT', exit.x, exit.y + 4);
   for (const l of loot) if (!l.taken && (inCone(player, l) || Math.hypot(l.x - player.x, l.y - player.y) < 80)) {
-    ctx.fillStyle = '#ffd76a'; ctx.font = 'bold 8px monospace'; ctx.fillText(l.kind, l.x, l.y - 13);
+    // Diamond only here: the overlay pass draws the single boxed loot label.
+    ctx.fillStyle = '#ffd76a';
     ctx.beginPath();
     ctx.moveTo(l.x, l.y - 9); ctx.lineTo(l.x + 8, l.y); ctx.lineTo(l.x, l.y + 9); ctx.lineTo(l.x - 8, l.y);
     ctx.closePath(); ctx.fill();
@@ -821,8 +952,8 @@ function draw() {
   // Walls & crates
   for (const [c, r] of walls) {
     const wx = c * TILE, wy = r * TILE;
-    ctx.fillStyle = '#232b34'; ctx.fillRect(wx, wy, TILE, TILE);
-    ctx.fillStyle = '#2e3944'; ctx.fillRect(wx, wy, TILE, 9);
+    ctx.fillStyle = '#39434e'; ctx.fillRect(wx, wy, TILE, TILE);
+    ctx.fillStyle = '#4a5764'; ctx.fillRect(wx, wy, TILE, 9);
     ctx.fillStyle = 'rgba(255,205,150,0.35)'; ctx.fillRect(wx, wy + TILE - 3, TILE, 3);
     ctx.strokeStyle = 'rgba(10,14,18,0.7)'; ctx.lineWidth = 1;
     ctx.beginPath();
@@ -873,10 +1004,14 @@ function draw() {
   for (let i = 0; i <= 90; i++) {
     const ang = player.angle - player.cls.cone / 3 + player.cls.cone * 2 / 3 * i / 90;
     const d = rayDist(player.x, player.y, ang, player.cls.range * 0.72);
-    if (prevWD !== null && Math.abs(d - prevWD) > 42) ctx.lineTo(player.x, player.y);
+    if (prevWD !== null && Math.abs(d - prevWD) > 42) {
+      ctx.lineTo(player.x, player.y); ctx.closePath();
+      ctx.moveTo(player.x, player.y);
+    }
     ctx.lineTo(player.x + Math.cos(ang) * d, player.y + Math.sin(ang) * d);
     prevWD = d;
   }
+  ctx.lineTo(player.x, player.y);
   ctx.closePath(); ctx.fillStyle = 'rgba(255,60,70,0.13)'; ctx.fill();
   const noiseR = { idle: 18, sneak: 14, walk: 36, sprint: 62 }[player.moveState] || 36;
   ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 1.5;
@@ -905,18 +1040,25 @@ function draw() {
   ctx.restore();
   // Darkness: everything outside the flashlight cone and a small halo falls to black
   mctx.clearRect(0, 0, W, H);
-  mctx.fillStyle = 'rgba(2,3,6,0.63)'; mctx.fillRect(0, 0, W, H);
+  mctx.fillStyle = `rgba(2,3,6,${operation().dark})`; mctx.fillRect(0, 0, W, H);
   mctx.globalCompositeOperation = 'destination-out';
   const px = (player.x - camX) * ZOOM, py = (player.y - camY) * ZOOM;
   let halo = mctx.createRadialGradient(px, py, 10, px, py, 150);
   halo.addColorStop(0, 'rgba(0,0,0,0.95)'); halo.addColorStop(1, 'rgba(0,0,0,0)');
   mctx.fillStyle = halo; mctx.beginPath(); mctx.arc(px, py, 150, 0, Math.PI * 2); mctx.fill();
   mctx.beginPath(); mctx.moveTo(px, py);
+  let prevMD = null;
   for (let i = 0; i <= 90; i++) {
     const ang = player.angle - player.cls.cone / 2 + player.cls.cone * i / 90;
     const d = rayDist(player.x, player.y, ang, player.cls.range) * ZOOM;
+    if (prevMD !== null && Math.abs(d - prevMD) > 42 * ZOOM) {
+      mctx.lineTo(px, py); mctx.closePath();
+      mctx.moveTo(px, py);
+    }
     mctx.lineTo(px + Math.cos(ang) * d, py + Math.sin(ang) * d);
+    prevMD = d;
   }
+  mctx.lineTo(px, py);
   mctx.closePath();
   const cg = mctx.createRadialGradient(px, py, 10, px, py, player.cls.range * ZOOM);
   cg.addColorStop(0, 'rgba(0,0,0,1)'); cg.addColorStop(0.75, 'rgba(0,0,0,0.92)'); cg.addColorStop(1, 'rgba(0,0,0,0.25)');
@@ -945,15 +1087,79 @@ function draw() {
     conePath(b);
     ctx.fillStyle = b.seen > 0 ? 'rgba(255,70,80,0.075)' : 'rgba(255,190,90,0.06)';
     ctx.fill();
-    ctx.strokeStyle = b.seen > 0 ? 'rgba(255,90,100,0.35)' : 'rgba(255,200,110,0.25)';
+    ctx.strokeStyle = b.seen > 0 ? 'rgba(255,90,100,0.22)' : 'rgba(255,200,110,0.14)';
     ctx.lineWidth = 1.5; ctx.stroke();
+  }
+  for (const cam of cameras) { // camera cones + bodies stay readable: time the sweep
+    const camView = { x: cam.x, y: cam.y, angle: cam.angle, cls: { cone: 0.62, range: 235 } };
+    conePath(camView);
+    ctx.fillStyle = cam.alarm > 0.05 ? 'rgba(255,70,80,0.14)' : 'rgba(87,215,255,0.07)';
+    ctx.fill();
+    ctx.strokeStyle = cam.alarm > 0.05 ? 'rgba(255,90,100,0.35)' : 'rgba(87,215,255,0.18)';
+    ctx.lineWidth = 1.5; ctx.stroke();
+    // Ceiling mount plate and arm, so the camera reads as mounted hardware,
+    // not a floating diamond (18 Dec).
+    ctx.fillStyle = 'rgba(10,15,21,0.92)';
+    ctx.beginPath(); ctx.arc(cam.x, cam.y, 12, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(87,215,255,0.55)'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = '#2a3744';
+    ctx.beginPath(); ctx.arc(cam.x, cam.y, 4.5, 0, Math.PI * 2); ctx.fill();
+    ctx.save(); ctx.translate(cam.x, cam.y); ctx.rotate(cam.angle);
+    ctx.strokeStyle = '#3d4f61'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(8, 0); ctx.stroke();
+    ctx.fillStyle = '#10161e'; ctx.beginPath(); ctx.roundRect(2, -7, 20, 14, 4); ctx.fill();
+    ctx.strokeStyle = '#57d7ff'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = cam.alarm > 0.05 ? '#ff4658' : '#57d7ff';
+    ctx.beginPath(); ctx.arc(19, 0, 4, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+    const camLabel = cam.alarm > 0.05 ? 'CAM !' : 'CAM';
+    ctx.font = 'bold 9px monospace'; ctx.textAlign = 'center';
+    const cw = ctx.measureText(camLabel).width + 10;
+    ctx.fillStyle = 'rgba(5,12,18,0.88)';
+    ctx.beginPath(); ctx.roundRect(cam.x - cw / 2, cam.y - 28, cw, 13, 4); ctx.fill();
+    ctx.strokeStyle = 'rgba(87,215,255,0.45)'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = cam.alarm > 0.05 ? '#ff8a94' : '#bfe9ff';
+    ctx.fillText(camLabel, cam.x, cam.y - 18);
+    if (cam.alarm > 0.05) { ctx.fillStyle = '#1c262f'; ctx.fillRect(cam.x - 16, cam.y + 12, 32, 5);
+      ctx.fillStyle = '#ff4658'; ctx.fillRect(cam.x - 16, cam.y + 12, 32 * cam.alarm, 5); }
+  }
+  // Actor labels redrawn above darkness: the in-actor copies sit under the
+  // darkness mask and the cone gradient, so HUNTER/ALLY read clipped.
+  for (const b of bots) {
+    if (b.dead || !b.kind || Math.hypot(b.x - player.x, b.y - player.y) > 420) continue;
+    if (!(inCone(player, b) || Math.hypot(b.x - player.x, b.y - player.y) < 90)) continue;
+    ctx.font = 'bold 9px monospace'; ctx.textAlign = 'center';
+    const kw = ctx.measureText(b.kind.name).width + 8;
+    const lx = Math.max(camX + kw / 2 + 2, Math.min(camX + W / ZOOM - kw / 2 - 2, b.x));
+    ctx.fillStyle = 'rgba(8,10,14,0.88)';
+    ctx.beginPath(); ctx.roundRect(lx - kw / 2, b.y - 34, kw, 11, 3); ctx.fill();
+    ctx.fillStyle = b.kind.color; ctx.fillText(b.kind.name, lx, b.y - 25.5);
+  }
+  if (ally && !ally.dead) {
+    const label = ally.downed ? 'DOWN — HOLD F' : 'ALLY';
+    ctx.font = 'bold 9px monospace'; ctx.textAlign = 'center';
+    const lw = ctx.measureText(label).width + 10;
+    const lx = Math.max(camX + lw / 2 + 2, Math.min(camX + W / ZOOM - lw / 2 - 2, ally.x));
+    ctx.fillStyle = 'rgba(5,12,9,0.88)';
+    ctx.beginPath(); ctx.roundRect(lx - lw / 2, ally.y - 36, lw, 13, 4); ctx.fill();
+    ctx.strokeStyle = 'rgba(55,224,139,0.55)'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = '#9dffc9'; ctx.fillText(label, lx, ally.y - 26);
+  }
+  for (const d of decoys) { // decoy beeper, blinking where it landed
+    ctx.fillStyle = '#ffd76a'; ctx.beginPath(); ctx.arc(d.x, d.y, 6, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#14181e'; ctx.beginPath(); ctx.arc(d.x, d.y, 2.6, 0, Math.PI * 2); ctx.fill();
+    ctx.font = 'bold 9px monospace'; ctx.textAlign = 'center'; ctx.fillStyle = '#ffe9a8';
+    ctx.fillText('DECOY', d.x, d.y - 12);
   }
   for (const core of intel) if (!core.taken) { // objective glow readable in the dark
     ctx.fillStyle = 'rgba(87,215,255,0.9)';
     ctx.beginPath(); ctx.arc(core.x, core.y, 5, 0, Math.PI * 2); ctx.fill();
     ctx.strokeStyle = 'rgba(87,215,255,0.55)'; ctx.lineWidth = 2;
     ctx.beginPath(); ctx.arc(core.x, core.y, 11 + Math.sin(time * 5) * 2, 0, Math.PI * 2); ctx.stroke();
-    if (core.y - camY < H / ZOOM - 26 && core.y - camY > 24) {
+    // Label only cores actually inside the view. Clamping off-screen cores to
+    // the edge stacked two INTEL labels on the right wall in the cone shot.
+    if (core.y - camY < H / ZOOM - 26 && core.y - camY > 24
+        && core.x - camX > 24 && core.x - camX < W / ZOOM - 24) {
       ctx.fillStyle = '#bfe9ff'; ctx.font = 'bold 9px monospace'; ctx.textAlign = 'center';
       ctx.fillText('INTEL', core.x, core.y - 18);
     }
@@ -968,11 +1174,21 @@ function draw() {
     ctx.moveTo(l.x, l.y - 8); ctx.lineTo(l.x + 7, l.y); ctx.lineTo(l.x, l.y + 8); ctx.lineTo(l.x - 7, l.y);
     ctx.closePath(); ctx.fill();
   }
-  for (const s of smokes) { // smoke stays readable over darkness: it blocks sight
-    const sg = ctx.createRadialGradient(s.x, s.y, 6, s.x, s.y, s.r);
-    sg.addColorStop(0, `rgba(165,178,190,${Math.min(0.42, s.life / 5)})`);
-    sg.addColorStop(1, 'rgba(190,200,210,0)');
-    ctx.fillStyle = sg; ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
+  for (const s of smokes) { // smoke: clustered puffs with lit tops, never one grey blob
+    const baseA = Math.min(0.5, s.life / 4.5);
+    const puffs = [[0,0,0.62],[0.45,-0.2,0.45],[-0.42,-0.25,0.42],[0.25,0.38,0.44],[-0.3,0.35,0.4],[0.62,0.25,0.32],[-0.62,0.1,0.3],[0.05,-0.5,0.36]];
+    for (const [ox, oy, rr2] of puffs) {
+      const px2 = s.x + ox * s.r, py2 = s.y + oy * s.r, pr = rr2 * s.r;
+      const sg = ctx.createRadialGradient(px2 - pr * 0.3, py2 - pr * 0.35, 2, px2, py2, pr);
+      sg.addColorStop(0, `rgba(215,226,235,${baseA})`);
+      sg.addColorStop(0.65, `rgba(150,164,178,${baseA * 0.75})`);
+      sg.addColorStop(1, 'rgba(120,134,148,0)');
+      ctx.fillStyle = sg; ctx.beginPath(); ctx.arc(px2, py2, pr, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.strokeStyle = `rgba(220,232,242,${baseA * 0.55})`; ctx.lineWidth = 1.6; ctx.lineCap = 'round';
+    for (const [ox, oy, rr2] of puffs.slice(0, 5)) {
+      ctx.beginPath(); ctx.arc(s.x + ox * s.r, s.y + oy * s.r, rr2 * s.r * 0.82, Math.PI * 1.05, Math.PI * 1.75); ctx.stroke();
+    }
   }
   for (const m of soundMarks) { // fading footstep / shot marks, heard through walls
     ctx.fillStyle = `rgba(${m.color},${Math.min(0.9, m.life / 2.4)})`;
@@ -998,7 +1214,7 @@ function draw() {
   ctx.fillStyle = '#1c262f'; ctx.fillRect(24, 68, 220, 9);
   ctx.fillStyle = '#57d7ff'; ctx.fillRect(24, 68, 220 * Math.max(0, Math.min(1, player.hp / player.maxhp)), 9);
   if (player.shieldHp > 0) { ctx.fillStyle = '#b78cff'; ctx.fillRect(24, 64, 220 * Math.min(1, player.shieldHp / 60), 3); }
-  ctx.fillStyle = '#8fa6b8'; ctx.font = '12px monospace';
+  ctx.fillStyle = '#a9c2d4'; ctx.font = 'bold 12px monospace';
   ctx.fillText(`guards ${kills}/${bots.length} · intel ${intelGot}/${intel.length} · ${Math.round(time)}s`, 24, 92);
   // Player HP bar + number above darkness, under the character.
   const hbx = (player.x - camX) * ZOOM, hby = (player.y - camY) * ZOOM + 34;
@@ -1006,6 +1222,15 @@ function draw() {
   ctx.fillStyle = '#37e08b'; ctx.fillRect(hbx - 26, hby, 52 * Math.max(0, Math.min(1, player.hp / player.maxhp)), 7);
   ctx.fillStyle = '#eafff2'; ctx.font = 'bold 12px monospace'; ctx.textAlign = 'center';
   ctx.fillText(String(Math.ceil(Math.max(0, player.hp))), hbx, hby + 20);
+  // YOU marker above the player, matching the ALLY label's read.
+  if (!player.dead) {
+    const youY = (player.y - camY) * ZOOM - 46;
+    ctx.fillStyle = 'rgba(4,14,20,0.88)';
+    ctx.beginPath(); ctx.roundRect(hbx - 19, youY - 11, 38, 15, 4); ctx.fill();
+    ctx.strokeStyle = 'rgba(87,215,255,0.7)'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = '#bfe9ff'; ctx.font = 'bold 11px monospace';
+    ctx.fillText('YOU', hbx, youY);
+  }
   // Objective arrow to exit
   const goal = mode === 'elimination'
     ? (bots.filter(b => !b.dead).sort((a, b) =>
@@ -1019,11 +1244,11 @@ function draw() {
   const keycap = (x, label, sub, ready) => {
     ctx.fillStyle = ready ? 'rgba(18,30,40,0.88)' : 'rgba(10,16,22,0.75)';
     ctx.strokeStyle = ready ? 'rgba(160,210,240,0.8)' : 'rgba(110,130,145,0.45)'; ctx.lineWidth = 1.5;
-    ctx.beginPath(); ctx.roundRect(x, H - 62, 52, 48, 7); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.roundRect(x, H - 70, 52, 48, 7); ctx.fill(); ctx.stroke();
     ctx.fillStyle = ready ? '#eaf6ff' : '#7d929f'; ctx.font = 'bold 17px monospace'; ctx.textAlign = 'center';
-    ctx.fillText(label, x + 26, H - 36);
-    ctx.font = '10px monospace'; ctx.fillStyle = '#9fc6de';
-    ctx.fillText(sub, x + 26, H - 20);
+    ctx.fillText(label, x + 26, H - 44);
+    ctx.font = 'bold 10px monospace'; ctx.fillStyle = '#c4e2f4';
+    ctx.fillText(sub, x + 26, H - 28);
   };
   keycap(16, 'Q', player.scanCd > 0 ? Math.ceil(player.scanCd) + 's' : 'SCAN', player.scanCd <= 0);
   keycap(76, 'E', 'HEAL +' + player.healCharges, player.healCharges > 0);
@@ -1034,37 +1259,57 @@ function draw() {
     const ready = player.abilityCd <= 0;
     ctx.fillStyle = ready ? 'rgba(30,26,12,0.9)' : 'rgba(10,16,22,0.75)';
     ctx.strokeStyle = ready ? 'rgba(255,215,106,0.9)' : 'rgba(110,130,145,0.45)'; ctx.lineWidth = 1.5;
-    ctx.beginPath(); ctx.roundRect(316, H - 62, 104, 48, 7); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.roundRect(316, H - 70, 104, 48, 7); ctx.fill(); ctx.stroke();
     ctx.fillStyle = ready ? '#ffd76a' : '#7d929f'; ctx.font = 'bold 15px monospace'; ctx.textAlign = 'center';
-    ctx.fillText('SPACE', 368, H - 36);
-    ctx.font = '10px monospace'; ctx.fillStyle = '#d8c49a';
-    ctx.fillText(ready ? ABILITY[player.cls.name] : ABILITY[player.cls.name] + ' ' + Math.ceil(player.abilityCd) + 's', 368, H - 20);
+    ctx.fillText('SPACE', 368, H - 44);
+    ctx.font = 'bold 10px monospace'; ctx.fillStyle = '#e8d8ae';
+    ctx.fillText(ready ? ABILITY[player.cls.name] : ABILITY[player.cls.name] + ' ' + Math.ceil(player.abilityCd) + 's', 368, H - 28);
   }
-  // Stamina under the keycaps' row, left side.
-  ctx.fillStyle = 'rgba(10,16,22,0.8)'; ctx.fillRect(16, H - 74, 232, 7);
+  keycap(428, 'G', 'DECOY x' + (player.decoys || 0), (player.decoys || 0) > 0);
+  // Stamina bar above the keycaps, labelled — an unlabelled cyan bar read
+  // as decoration in the gauntlet (18 Dec).
+  ctx.fillStyle = 'rgba(5,10,15,0.78)';
+  ctx.beginPath(); ctx.roundRect(12, H - 100, 240, 24, 6); ctx.fill();
+  ctx.fillStyle = '#bfe9ff'; ctx.font = 'bold 11px monospace'; ctx.textAlign = 'left';
+  ctx.fillText('STAMINA — SHIFT SPRINT', 18, H - 90);
+  ctx.fillStyle = 'rgba(10,16,22,0.9)'; ctx.fillRect(18, H - 86, 228, 6);
   ctx.fillStyle = player.stamina > 25 ? '#57d7ff' : '#ff8a5c';
-  ctx.fillRect(16, H - 74, 232 * player.stamina / 100, 7);
+  ctx.fillRect(18, H - 86, 228 * player.stamina / 100, 6);
   ctx.fillStyle = player.ammo <= 6 ? '#ff8a94' : '#e8f2fa';
   ctx.font = 'bold 30px monospace'; ctx.textAlign = 'right';
-  ctx.fillText(player.reloading > 0 ? '···' : `${player.ammo}/${player.mag}`, W - 24, H - 28);
-  ctx.font = '11px monospace'; ctx.fillStyle = '#8fa6b8';
-  ctx.fillText(player.reloading > 0 ? 'RELOADING' : 'AUTO-FIRE IN CONE', W - 24, H - 12);
+  ctx.fillText(player.reloading > 0 ? '···' : `${player.ammo}/${player.mag}`, W - 24, H - 36);
+  ctx.font = 'bold 12px monospace'; ctx.fillStyle = '#a9c2d4';
+  ctx.fillText(player.reloading > 0 ? 'RELOADING' : 'AUTO-FIRE', W - 24, H - 20);
   if (player.reloading > 0) {
     ctx.fillStyle = '#1c262f'; ctx.fillRect(W - 124, H - 22, 100, 6);
     ctx.fillStyle = '#ffd76a'; ctx.fillRect(W - 124, H - 22, 100 * (1 - player.reloading / 1.6), 6);
   }
-  // Objective, top centre, in its own pill so event messages never overlap it.
+  // Objective and stealth state share one top-centre pill: two stacked
+  // pills plus the event banner read as a banner pile (18 Dec). Status is
+  // a coloured segment after a divider, same pill, no second row.
   {
     const label = mode === 'elimination'
       ? `ELIMINATION — guards ${kills}/${bots.length}, then extract`
-      : `EXTRACTION — intel cores ${intelGot}/${intel.length}, then EXIT`;
+      : `${operation().name} — intel cores ${intelGot}/${intel.length}, then EXIT`;
+    const spotted = bots.some(b => !b.dead && b.seen > 0) || cameras.some(c => c.alarm >= 1);
+    const suspicious = !spotted && (bots.some(b => !b.dead && b.alert > 0.25)
+      || cameras.some(c => c.alarm > 0.05));
+    const st = spotted ? ['! SPOTTED', '#ff5468'] : suspicious ? ['? SUSPICIOUS', '#ffb84d'] : ['UNSEEN', '#2eff9a'];
     ctx.font = 'bold 13px monospace';
-    const tw = ctx.measureText(label).width;
-    ctx.fillStyle = 'rgba(5,10,15,0.72)';
-    ctx.beginPath(); ctx.roundRect(W / 2 - tw / 2 - 14, 10, tw + 28, 26, 13); ctx.fill();
-    ctx.strokeStyle = 'rgba(120,160,190,0.4)'; ctx.lineWidth = 1; ctx.stroke();
-    ctx.textAlign = 'center'; ctx.fillStyle = 'rgba(220,238,252,0.95)';
-    ctx.fillText(label, W / 2, 28);
+    const lw = ctx.measureText(label).width;
+    ctx.font = 'bold 14px monospace';
+    const sw = ctx.measureText(st[0]).width;
+    const tw = lw + 18 + sw;
+    ctx.fillStyle = 'rgba(5,10,15,0.8)';
+    ctx.beginPath(); ctx.roundRect(W / 2 - tw / 2 - 14, 10, tw + 28, 28, 14); ctx.fill();
+    ctx.strokeStyle = st[1]; ctx.lineWidth = 1.4; ctx.stroke();
+    ctx.textAlign = 'left'; ctx.font = 'bold 13px monospace';
+    ctx.fillStyle = 'rgba(220,238,252,0.95)';
+    ctx.fillText(label, W / 2 - tw / 2, 29);
+    ctx.fillStyle = 'rgba(140,170,195,0.7)';
+    ctx.fillRect(W / 2 - tw / 2 + lw + 8, 16, 1.5, 16);
+    ctx.font = 'bold 14px monospace'; ctx.fillStyle = st[1];
+    ctx.fillText(st[0], W / 2 - tw / 2 + lw + 18, 29);
   }
   if (player.downed) {
     ctx.fillStyle = '#ff8a94'; ctx.font = 'bold 20px monospace';
@@ -1077,7 +1322,7 @@ function draw() {
   // Weapon panel top-right, aligned with the minimap below it: silhouette
   // and gun name inside one panel, nothing floating or clipped.
   {
-    const px0 = W - 174, py0 = 12, pw = 150, ph = 56;
+    const px0 = W - 214, py0 = 12, pw = 190, ph = 56;
     ctx.fillStyle = 'rgba(5,10,15,0.68)'; ctx.fillRect(px0, py0, pw, ph);
     ctx.strokeStyle = 'rgba(120,160,190,0.35)'; ctx.lineWidth = 1; ctx.strokeRect(px0, py0, pw, ph);
     ctx.save(); ctx.translate(px0 + pw / 2, py0 + 20); ctx.fillStyle = 'rgba(210,232,248,0.92)';
@@ -1091,20 +1336,20 @@ function draw() {
   }
   // Minimap: explored rooms only; sound marks are the enemy read, not wallhack dots.
   {
-    const mx = W - 174, my = 76, mw = 150, mh = 100, sx = mw / W, sy = mh / H;
+    const mx = W - 214, my = 76, mw = 190, mh = 127, sx = mw / W, sy = mh / H;
     ctx.fillStyle = 'rgba(5,10,15,0.78)'; ctx.fillRect(mx, my, mw, mh);
     ctx.save(); ctx.beginPath(); ctx.rect(mx, my, mw, mh); ctx.clip();
     for (const key of explored) {
       const [c, r] = key.split(',').map(Number);
-      ctx.fillStyle = MAP[r][c] === '#' ? '#33414f' : MAP[r][c] === 'C' ? '#6b4d26' : '#1d2c38';
+      ctx.fillStyle = MAP[r][c] === '#' ? '#4a5a68' : MAP[r][c] === 'C' ? '#8a6535' : '#2c4252';
       ctx.fillRect(mx + c * TILE * sx, my + r * TILE * sy, TILE * sx, TILE * sy);
     }
     ctx.strokeStyle = 'rgba(255,70,80,0.8)'; ctx.beginPath();
     ctx.arc(mx + zone.x * sx, my + zone.y * sy, zone.r * sx, 0, Math.PI * 2); ctx.stroke();
     for (const core of intel) if (!core.taken) {
-      ctx.fillStyle = '#57d7ff'; ctx.fillRect(mx + core.x * sx - 2, my + core.y * sy - 2, 4, 4);
+      ctx.fillStyle = '#57d7ff'; ctx.beginPath(); ctx.arc(mx + core.x * sx, my + core.y * sy, 4, 0, Math.PI * 2); ctx.fill();
     }
-    ctx.fillStyle = '#2eff9a'; ctx.fillRect(mx + exit.x * sx - 2.5, my + exit.y * sy - 2.5, 5, 5);
+    ctx.fillStyle = '#2eff9a'; ctx.fillRect(mx + exit.x * sx - 4, my + exit.y * sy - 4, 8, 8);
     for (const m of soundMarks) {
       ctx.fillStyle = `rgba(${m.color},${Math.min(1, m.life / 2)})`;
       ctx.beginPath(); ctx.arc(mx + m.x * sx, my + m.y * sy, 2.6, 0, Math.PI * 2); ctx.fill();
@@ -1116,6 +1361,9 @@ function draw() {
     ctx.moveTo(6, 0); ctx.lineTo(-4, -4); ctx.lineTo(-4, 4); ctx.closePath(); ctx.fill(); ctx.restore();
     ctx.restore();
     ctx.strokeStyle = 'rgba(120,160,190,0.5)'; ctx.lineWidth = 1.5; ctx.strokeRect(mx, my, mw, mh);
+    ctx.fillStyle = 'rgba(5,10,15,0.85)'; ctx.fillRect(mx, my, 44, 16);
+    ctx.fillStyle = '#bfe9ff'; ctx.font = 'bold 11px monospace'; ctx.textAlign = 'left';
+    ctx.fillText('MAP', mx + 7, my + 12);
   }
   if (lastHit) { // red arc on the side the shot came from
     const hx = (player.x - camX) * ZOOM, hy = (player.y - camY) * ZOOM;
@@ -1123,61 +1371,147 @@ function draw() {
     ctx.beginPath(); ctx.arc(hx, hy, 52, lastHit.ang - 0.55, lastHit.ang + 0.55); ctx.stroke();
   }
   if (message && state === 'play') {
-    // Event banner below the objective pill, on its own backdrop.
+    // Event banner under the objective pill, on its own backdrop.
     ctx.font = 'bold 21px monospace';
     const tw = ctx.measureText(message).width;
     ctx.fillStyle = 'rgba(5,10,15,0.66)';
-    ctx.beginPath(); ctx.roundRect(W / 2 - tw / 2 - 16, 44, tw + 32, 32, 8); ctx.fill();
+    ctx.beginPath(); ctx.roundRect(W / 2 - tw / 2 - 16, 46, tw + 32, 32, 8); ctx.fill();
     ctx.textAlign = 'center'; ctx.fillStyle = '#ffd76a';
-    ctx.fillText(message, W / 2, 67);
+    ctx.fillText(message, W / 2, 69);
   }
   ctx.restore();
   if (state === 'menu') {
-    ctx.fillStyle = '#03060a'; ctx.fillRect(0, 0, W, H);
+    // Menu over the dark facility itself: floor grid, wall silhouettes and one
+    // sweeping flashlight cone, so the first screen is the game, not a black form.
+    const bg = ctx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, '#0b1420'); bg.addColorStop(0.55, '#070d16'); bg.addColorStop(1, '#03060a');
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = 'rgba(90,130,160,0.13)'; ctx.lineWidth = 1;
+    for (let gx = 0; gx <= W; gx += 48) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, H); ctx.stroke(); }
+    for (let gy = 0; gy <= H; gy += 48) { ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(W, gy); ctx.stroke(); }
+    const sweep = -0.5 + Math.sin(time * 0.7) * 0.55;
+    const cone = ctx.createRadialGradient(W / 2, 128, 8, W / 2, 128, 560);
+    cone.addColorStop(0, 'rgba(255,226,175,0.30)'); cone.addColorStop(1, 'rgba(255,160,80,0)');
+    ctx.fillStyle = cone; ctx.beginPath(); ctx.moveTo(W / 2, 128);
+    ctx.arc(W / 2, 128, 560, Math.PI / 2 + sweep - 0.34, Math.PI / 2 + sweep + 0.34);
+    ctx.closePath(); ctx.fill();
+    for (const [lx, ly, lc] of [[52,52,'#57d7ff'],[908,52,'#ff4658'],[52,596,'#ffd76a'],[908,596,'#2eff9a']]) {
+      ctx.fillStyle = lc; ctx.beginPath(); ctx.arc(lx, ly, 3.5, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = lc + '55'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(lx, ly, 12 + Math.sin(time * 3 + lx) * 3, 0, Math.PI * 2); ctx.stroke();
+    }
     ctx.textAlign = 'center';
-    ctx.fillStyle = '#ffd76a'; ctx.font = 'bold 54px monospace';
-    ctx.fillText('BLACKGLASS', W / 2, 104);
-    ctx.fillStyle = '#9fc6de'; ctx.font = 'bold 15px monospace';
-    ctx.fillText('LAST EXTRACTION', W / 2, 130);
-    ctx.fillStyle = '#d7e3ee'; ctx.font = '15px monospace';
-    ctx.fillText('Top-down stealth. Your flashlight cone is your eyes —', W / 2, 162);
-    ctx.fillText('outside it, footsteps and gunfire are all you get.', W / 2, 184);
-    ctx.font = 'bold 17px monospace'; ctx.fillStyle = '#9dffc9';
-    ctx.fillText(mode === 'elimination' ? 'MODE: ELIMINATION  (X to switch)' : 'MODE: EXTRACTION — 2 intel cores, then EXIT  (X to switch)', W / 2, 222);
-    // Hero cards: one per class, selected card lit in its class colour.
+    ctx.fillStyle = '#ffd76a'; ctx.font = 'bold 52px monospace';
+    ctx.fillText('BLACKGLASS', W / 2, 72);
+    ctx.fillStyle = '#9fc6de'; ctx.font = 'bold 14px monospace';
+    ctx.fillText('LAST EXTRACTION — 3 OPERATIONS · 5 HEROES · 4 GUARD KINDS · UP TO 5 CAMERAS', W / 2, 96);
+    ctx.fillStyle = '#d7e3ee'; ctx.font = '14px monospace';
+    ctx.fillText('Your flashlight cone is your eyes. Outside it, footsteps and gunfire are all you get.', W / 2, 120);
+    // Operation cards: Z cycles, the selected operation is what reset() builds.
+    OPERATIONS.forEach((op, i) => {
+      const cw = 286, chh = 58, gap = 14;
+      const x0 = W / 2 - (cw * 3 + gap * 2) / 2 + i * (cw + gap), y0 = 136;
+      const sel = operationIdx === i;
+      ctx.fillStyle = sel ? 'rgba(38,32,14,0.96)' : 'rgba(10,16,22,0.9)';
+      ctx.beginPath(); ctx.roundRect(x0, y0, cw, chh, 9); ctx.fill();
+      ctx.strokeStyle = sel ? '#ffd76a' : 'rgba(110,130,145,0.45)'; ctx.lineWidth = sel ? 2.5 : 1.2; ctx.stroke();
+      ctx.font = 'bold 16px monospace'; ctx.fillStyle = sel ? '#ffd76a' : '#c7d6e2';
+      ctx.fillText((sel ? '▶ ' : '') + op.name, x0 + cw / 2, y0 + 24);
+      ctx.font = '12px monospace'; ctx.fillStyle = '#9fc6de';
+      ctx.fillText(op.desc, x0 + cw / 2, y0 + 44);
+    });
+    ctx.font = 'bold 13px monospace'; ctx.fillStyle = '#9dffc9';
+    ctx.fillText((mode === 'elimination' ? 'MODE: ELIMINATION' : 'MODE: EXTRACTION') + '   ·   Z operation   ·   X mode', W / 2, 216);
+    // Hero cards with a large operative portrait, selected card lit.
     CLASSES.forEach((c, i) => {
-      const cw = 168, chh = 196, gap = 12;
-      const x0 = W / 2 - (cw * 5 + gap * 4) / 2 + i * (cw + gap), y0 = 246;
+      const cw = 168, chh = 212, gap = 12;
+      const x0 = W / 2 - (cw * 5 + gap * 4) / 2 + i * (cw + gap), y0 = 230;
       const sel = player.classIdx === i;
       ctx.fillStyle = sel ? 'rgba(24,36,48,0.97)' : 'rgba(10,16,22,0.92)';
       ctx.beginPath(); ctx.roundRect(x0, y0, cw, chh, 10); ctx.fill();
       ctx.strokeStyle = sel ? c.color : 'rgba(110,130,145,0.4)'; ctx.lineWidth = sel ? 2.5 : 1.2; ctx.stroke();
       ctx.fillStyle = c.color; ctx.fillRect(x0, y0, cw, 6);
+      // portrait: each hero a different silhouette — build, headgear, gun length
+      ctx.save(); ctx.translate(x0 + cw / 2, y0 + 54); ctx.rotate(-Math.PI / 2); ctx.scale(1.3, 1.3);
+      ctx.strokeStyle = c.color + '88'; ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.arc(0, 0, 21, 0, Math.PI * 2); ctx.stroke();
+      const bulk = { SCOUT: 0.82, SNIPER: 0.9, TANK: 1.35, AMBUSHER: 1.0, TROOPER: 1.08 }[c.name];
+      const skin = { SCOUT: '#e8c39a', SNIPER: '#c98d5f', TANK: '#8a5a3b', AMBUSHER: '#e0b48c', TROOPER: '#6e452a' }[c.name];
+      const suit = { SCOUT: '#23404d', SNIPER: '#3d3620', TANK: '#3d2c24', AMBUSHER: '#2e2440', TROOPER: '#223d2c' }[c.name];
+      ctx.fillStyle = 'rgba(0,0,0,0.45)';
+      ctx.beginPath(); ctx.ellipse(2, 5, 15 * bulk, 8, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = suit; ctx.beginPath(); ctx.roundRect(-11, -12 * bulk, 22, 24 * bulk, 8); ctx.fill();
+      ctx.fillStyle = c.color; ctx.fillRect(-11, -2, 22, 4);
+      for (const sy of [-11 * bulk, 11 * bulk]) { ctx.fillStyle = suit;
+        ctx.beginPath(); ctx.ellipse(1, sy, c.name === 'TANK' ? 7 : 5, c.name === 'TANK' ? 5 : 3.6, 0, 0, Math.PI * 2); ctx.fill();
+        if (c.name === 'TANK') { ctx.fillStyle = c.color; ctx.beginPath(); ctx.arc(1, sy, 2, 0, Math.PI * 2); ctx.fill(); } }
+      // backpack / gear mass differs per class
+      ctx.fillStyle = '#161e26';
+      if (c.name === 'SNIPER') { ctx.beginPath(); ctx.roundRect(-17, -4, 6, 8, 3); ctx.fill(); }
+      if (c.name === 'TANK') { ctx.beginPath(); ctx.roundRect(-18, -9, 7, 18, 3); ctx.fill();
+        ctx.fillStyle = c.color; ctx.fillRect(-17, -1.5, 5, 3); }
+      if (c.name === 'SCOUT') { ctx.strokeStyle = c.color; ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.moveTo(-13, -8); ctx.lineTo(-20, -15); ctx.stroke();
+        ctx.fillStyle = c.color; ctx.beginPath(); ctx.arc(-20, -15, 1.8, 0, Math.PI * 2); ctx.fill(); }
+      // head + headgear: cap / hood / dome helmet / mask / helmet
+      ctx.fillStyle = skin; ctx.beginPath(); ctx.arc(2, 0, 6.5, 0, Math.PI * 2); ctx.fill();
+      if (c.name === 'SCOUT') { ctx.fillStyle = c.color;
+        ctx.beginPath(); ctx.arc(1, 0, 6.8, Math.PI * 0.5, Math.PI * 1.5); ctx.fill();
+        ctx.fillRect(4, -6.8, 7, 13.6); }
+      if (c.name === 'SNIPER' || c.name === 'AMBUSHER') { ctx.fillStyle = suit;
+        ctx.beginPath(); ctx.arc(0, 0, 8.4, Math.PI * 0.42, Math.PI * 1.58); ctx.fill();
+        ctx.strokeStyle = c.color; ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.arc(0, 0, 8.4, Math.PI * 0.42, Math.PI * 1.58); ctx.stroke(); }
+      if (c.name === 'AMBUSHER') { ctx.fillStyle = '#14181e';
+        ctx.beginPath(); ctx.arc(4.5, 0, 4.6, -1.1, 1.1); ctx.fill();
+        ctx.fillStyle = c.color; ctx.fillRect(6.5, -3.4, 2, 6.8); }
+      if (c.name === 'TANK') { ctx.fillStyle = '#2b333d';
+        ctx.beginPath(); ctx.arc(1, 0, 8.2, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = c.color; ctx.fillRect(-6, -1.6, 14, 3.2);
+        ctx.fillStyle = '#0d1117'; ctx.fillRect(5.5, -4.5, 3.4, 9); }
+      if (c.name === 'TROOPER') { ctx.fillStyle = '#26313d';
+        ctx.beginPath(); ctx.arc(1, 0, 7.2, Math.PI * 0.45, Math.PI * 1.55); ctx.fill();
+        ctx.fillStyle = c.color; ctx.fillRect(-5.5, -1.4, 4, 2.8); }
+      if (c.name !== 'AMBUSHER' && c.name !== 'TANK') {
+        ctx.strokeStyle = c.color; ctx.lineWidth = 2.6;
+        ctx.beginPath(); ctx.arc(2, 0, 5.2, -0.85, 0.85); ctx.stroke(); }
+      // gun: length and bulk per class, sniper longest, shotgun shortest/widest
+      const gl = { SCOUT: 22, SNIPER: 28, TANK: 26, AMBUSHER: 17, TROOPER: 27 }[c.name];
+      const gw = { SCOUT: 4.2, SNIPER: 3.6, TANK: 6.4, AMBUSHER: 6, TROOPER: 4.8 }[c.name];
+      ctx.fillStyle = '#14181e'; ctx.beginPath(); ctx.roundRect(7, -gw / 2, gl, gw, 2); ctx.fill();
+      ctx.fillRect(7 + gl, -1.6, 5, 3.2); ctx.fillRect(13, gw / 2, 4, 6);
+      if (c.name === 'SNIPER') { ctx.fillStyle = c.color;
+        ctx.beginPath(); ctx.arc(20, 0, 2.6, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#14181e'; ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.moveTo(28, 2); ctx.lineTo(33, 7); ctx.moveTo(28, -2); ctx.lineTo(33, -7); ctx.stroke(); }
+      if (c.name === 'TANK') { ctx.fillStyle = '#232a33'; ctx.beginPath(); ctx.roundRect(10, gw / 2, 10, 7, 2); ctx.fill(); }
+      if (c.name === 'AMBUSHER') { ctx.fillStyle = '#5d4028'; ctx.beginPath(); ctx.roundRect(15, -gw / 2 - 1, 7, gw + 2, 2); ctx.fill(); }
+      ctx.restore();
       ctx.font = 'bold 12px monospace'; ctx.fillStyle = '#8fa6b8';
-      ctx.fillText(String(i + 1), x0 + cw / 2, y0 + 26);
+      ctx.fillText(String(i + 1), x0 + cw / 2, y0 + 88);
       ctx.font = 'bold 19px monospace'; ctx.fillStyle = sel ? '#ffffff' : '#c7d6e2';
-      ctx.fillText(c.name, x0 + cw / 2, y0 + 52);
+      ctx.fillText(c.name, x0 + cw / 2, y0 + 110);
       ctx.font = 'bold 13px monospace'; ctx.fillStyle = c.color;
-      ctx.fillText(c.gun, x0 + cw / 2, y0 + 74);
-      // stat bars: HP / speed / cone range, normalised across classes
+      ctx.fillText(c.gun, x0 + cw / 2, y0 + 130);
       const stats = [['HP', c.hp / 170], ['SPEED', c.speed / 3.4], ['SIGHT', c.range / 440], ['NOISE', 1 - c.noise / 1.4]];
       stats.forEach(([label, v], si) => {
-        const by = y0 + 94 + si * 20;
-        ctx.font = '10px monospace'; ctx.fillStyle = '#8fa6b8'; ctx.textAlign = 'left';
-        ctx.fillText(label, x0 + 14, by + 8);
-        ctx.fillStyle = '#1c262f'; ctx.fillRect(x0 + 58, by, cw - 72, 8);
-        ctx.fillStyle = c.color; ctx.fillRect(x0 + 58, by, (cw - 72) * Math.max(0.06, Math.min(1, v)), 8);
+        const by = y0 + 140 + si * 14;
+        ctx.font = '9px monospace'; ctx.fillStyle = '#8fa6b8'; ctx.textAlign = 'left';
+        ctx.fillText(label, x0 + 12, by + 7);
+        ctx.fillStyle = '#1c262f'; ctx.fillRect(x0 + 52, by, cw - 64, 7);
+        ctx.fillStyle = c.color; ctx.fillRect(x0 + 52, by, (cw - 64) * Math.max(0.06, Math.min(1, v)), 7);
         ctx.textAlign = 'center';
       });
-      ctx.font = 'bold 12px monospace'; ctx.fillStyle = '#ffd76a';
-      ctx.fillText('SPACE · ' + ABILITY[c.name], x0 + cw / 2, y0 + chh - 14);
+      ctx.font = 'bold 11px monospace'; ctx.fillStyle = '#ffd76a';
+      ctx.fillText('SPACE · ' + ABILITY[c.name], x0 + cw / 2, y0 + chh - 8);
     });
-    ctx.fillStyle = '#eaf6ff'; ctx.font = 'bold 19px monospace';
-    ctx.fillText('ENTER / CLICK — deploy with your teammate', W / 2, 492);
+    ctx.fillStyle = '#eaf6ff'; ctx.font = 'bold 18px monospace';
+    ctx.fillText('ENTER / CLICK — deploy with your teammate', W / 2, 478);
     ctx.font = '13px monospace'; ctx.fillStyle = '#8fa6b8';
-    ctx.fillText('WASD move · mouse aim · auto-fire in cone · Shift sprint · C sneak', W / 2, 520);
-    ctx.fillText('Space ability · V knife · Q scan · E heal · F revive · T reload', W / 2, 542);
-    ctx.fillText('Knife from behind is a silent takedown. Sprinting is loud. Reloading is loud.', W / 2, 568);
+    ctx.fillText('WASD move · mouse aim · auto-fire in cone · Shift sprint · C sneak · V knife · G decoy', W / 2, 506);
+    ctx.fillText('Q scan · E heal · F revive · T reload · knife from behind is a silent takedown', W / 2, 530);
+    ctx.fillStyle = '#ffd76a'; ctx.font = 'bold 12px monospace';
+    ctx.fillText('Cameras sweep — time them, smoke them, or pull guards away with a decoy.', W / 2, 558);
   }
   if (state === 'win' || state === 'dead') {
     // End-of-run report: what the run actually was, not just a banner.
@@ -1223,6 +1557,7 @@ addEventListener('keydown', e => {
   if (state === 'menu') {
     if (k >= '1' && k <= '5') reset(Number(k) - 1);
     if (k === 'x') mode = mode === 'extract' ? 'elimination' : 'extract';
+    if (k === 'z') { operationIdx = (operationIdx + 1) % OPERATIONS.length; const ci = player.classIdx; reset(ci); state = 'menu'; }
     if (e.key === 'Enter') state = 'play';
     return;
   }
@@ -1248,27 +1583,31 @@ addEventListener('mouseup', () => mouse.down = false);
 reset(0);
 // Demo staging for screenshots: ?demo=1 puts the player mid-map, cone on a guard.
 if (DEMO) {
+  const opParam = Number(new URLSearchParams(location.search).get('op'));
+  if (opParam >= 0 && opParam < OPERATIONS.length) { operationIdx = opParam; reset(0); }
   player.x = 150; player.y = 245; player.angle = -0.98;
   mouse.x = player.x + 120; mouse.y = player.y - 200;
-  bots[0].x = 238; bots[0].y = 128; bots[0].angle = 2.1; bots[0].alert = 1; bots[0].seen = 1;
+  bots[0].x = 238; bots[0].y = 146; bots[0].angle = 2.1; bots[0].alert = 1; bots[0].seen = 1;
   bots[1].x = 300; bots[1].y = 470; bots[1].angle = -1.2;
   emitRipple(300, 470, 150, '255,90,90');
   emitRipple(700, 180, 190, '255,190,90');
   for (let i = 0; i < 90; i++) update(1 / 60);
   player.x = 150; player.y = 245; player.angle = -0.98;
-  bots[0].x = 238; bots[0].y = 128; bots[0].angle = 2.1; bots[0].seen = 1;
+  bots[0].x = 238; bots[0].y = 146; bots[0].angle = 2.1; bots[0].seen = 1;
   bots[1].x = 720; bots[1].y = 520;
   for (let i = 2; i < bots.length; i++) { bots[i].x = 120 + i * 110; bots[i].y = 590; }
   player.hp = player.maxhp; player.ammo = 17; bullets = []; particles = []; kills = 0;
   bots[0].dead = false; bots[0].hp = bots[0].maxhp;
   ally.x = 98; ally.y = 306; ally.angle = -0.98; ally.hp = ally.maxhp; ally.downed = false;
-  ripples = [{ x: 330, y: 430, r: 26, max: 54, color: '255,190,90', a: 0.8, life: 1.6, age: 0.5 }];
-  soundMarks = [{ x: 330, y: 430, color: '255,190,90', life: 2.2 },
-                { x: 300, y: 455, color: '255,190,90', life: 1.6 },
-                { x: player.x, y: player.y, color: '255,90,90', life: 2.2 }];
+  // No ripple staged below the view: its arcs peeked cut off at the bottom
+  // edge of the cone screenshot (gauntlet defect, 18 Dec).
+  ripples = [];
+  soundMarks = [{ x: player.x, y: player.y, color: '140,220,255', life: 2.2 }];
   for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++)
     if (Math.hypot(c * TILE + 16 - player.x, r * TILE + 16 - player.y) < 330) explored.add(c + ',' + r);
-  smokes = [{ x: 348, y: 368, r: 52, life: 4 }];
+  smokes = [];
+  decoys = [{ x: 272, y: 356, life: 5, tick: 9 }];
+  ripples.push({ x: 272, y: 356, r: 30, max: 54, color: '255,215,106', a: 0.85, life: 1.6, age: 0.4 });
   player.abilityCd = 0; lastHit = null;
   message = ''; time = 47;
   const exploreAround = (x, y, rad) => {
@@ -1283,13 +1622,13 @@ if (DEMO) {
     bots[0].x = player.x + Math.cos(player.angle) * 38;
     bots[0].y = player.y + Math.sin(player.angle) * 38;
     bots[0].angle = player.angle + 2.6; bots[0].alert = 0; bots[0].seen = 0;
-    bots[1].x = 852; bots[1].y = 148; bots[1].angle = 2.2; bots[1].alert = 0; bots[1].seen = 0;
+    bots[1].x = 818; bots[1].y = 252; bots[1].angle = 2.2; bots[1].alert = 0; bots[1].seen = 0;
     for (let i = 2; i < bots.length; i++) { bots[i].x = 70 + i * 36; bots[i].y = 76; bots[i].alert = 0; bots[i].seen = 0; }
     damage(bots[0], 999, player);
     player.knifeSwing = 0.13; message = 'SILENT TAKEDOWN'; messageTimer = 99;
     intelGot = 1; intel[0].taken = true; time = 83; smokes = [];
-    ripples = [{ x: 852, y: 148, r: 30, max: 58, color: '255,190,90', a: 0.8, life: 1.6, age: 0.5 }];
-    soundMarks = [{ x: 852, y: 148, color: '255,190,90', life: 2.2 }];
+    ripples = [{ x: 818, y: 252, r: 30, max: 58, color: '255,190,90', a: 0.8, life: 1.6, age: 0.5 }];
+    soundMarks = [{ x: 818, y: 252, color: '255,190,90', life: 2.2 }];
     exploreAround(player.x, player.y, 340);
   }
   if (new URLSearchParams(location.search).has('exit')) {
